@@ -190,10 +190,11 @@ class MangaFireProvider(
             .url(url)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "image/avif,image/webp,image/png,image/svg+xml,image/*,*/*;q=0.8")
-            .apply { header("Referer", referer?.let(::toAbsoluteUrl) ?: BASE_URL) }
+            .header("Referer", "$BASE_URL/")
             .build()
         client.newCall(request).execute().use { response ->
-            return response.body?.bytes() ?: ByteArray(0)
+            if (!response.isSuccessful) throw IOException("MangaFire image returned HTTP ${response.code}")
+            return response.body.bytes()
         }
     }
 

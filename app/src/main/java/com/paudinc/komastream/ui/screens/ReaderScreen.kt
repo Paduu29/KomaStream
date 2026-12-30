@@ -1021,6 +1021,9 @@ private suspend fun prefetchReaderPages(
 
 private fun readerRequestHeaders(providerId: String, chapterPath: String): Headers? {
     return when (providerId) {
+        "mangafire-en" -> Headers.Builder()
+            .add("Referer", "https://mangafire.to/")
+            .build()
         "mangadotnet-en" -> Headers.Builder()
             .add("User-Agent", com.paudinc.komastream.provider.providers.MangadotProvider.USER_AGENT)
             .add("Referer", "https://mangadot.net/")

@@ -17,6 +17,8 @@ import com.paudinc.komastream.data.model.ReaderPage
 import com.paudinc.komastream.provider.BROWSER_USER_AGENT
 import com.paudinc.komastream.provider.BrowserChallenge
 import com.paudinc.komastream.provider.MangaProvider
+import com.paudinc.komastream.provider.hasBrowserClearance
+import com.paudinc.komastream.provider.loadBrowserDocument
 import com.paudinc.komastream.provider.withBrowserSession
 import com.paudinc.komastream.utils.LibrarySettingsState
 import com.paudinc.komastream.utils.chapterValue
@@ -37,6 +39,7 @@ class ManhwaLatinoProvider(
     companion object {
         const val PROVIDER_ID = "manhwa-latino-es"
         const val USER_AGENT = BROWSER_USER_AGENT
+        private const val WELCOME_TITLE = "Bienvenida a la lectura"
     }
 
     override val id: String = PROVIDER_ID
@@ -46,7 +49,10 @@ class ManhwaLatinoProvider(
     override val logoUrl: String = "https://zai.manhwa-latino.com/wp-content/uploads/2023/05/icon-l.png"
 
     private val baseUrl = websiteUrl
+    private val appContext = context.applicationContext
     private val client = baseClient.withBrowserSession("manhwa-latino.com")
+    @Volatile private var lastPage: SearchPage? = null
+    @Volatile private var mangaPrefix: String? = null
 
     override fun fetchHomeFeed(): HomeFeed {
         val adultContentEnabled = isAdultContentEnabled()
@@ -96,12 +102,12 @@ class ManhwaLatinoProvider(
             "featured" -> HomeSectionPageResult(
                 type = HomeSectionType.MANGAS,
                 mangas = featuredMangas,
-                hasMore = hasNextPage(document),
+                hasMore = nextPage(document) != null,
             )
             "latest-updates" -> HomeSectionPageResult(
                 type = HomeSectionType.CHAPTERS,
                 chapters = latestUpdates,
-                hasMore = hasNextPage(document),
+                hasMore = nextPage(document) != null,
             )
             else -> null
         }
@@ -125,25 +131,38 @@ class ManhwaLatinoProvider(
         take: Int,
     ): CatalogSearchResult {
         val adultContentEnabled = isAdultContentEnabled()
-        val pageSize = take.coerceAtLeast(1)
-        val page = (skip / pageSize) + 1
-        val localSkip = skip % pageSize
-        val searchPath = buildSearchPath(query = query, page = page)
-        val document = getDocument(searchPath)
-        val pageItems = parseMangaCards(document, adultContentEnabled).map { it.manga }
-        val hasMore = hasNextPage(document)
+        // Search redirects to a site-generated path. Follow its next link and
+        // count only visible cards, since filtering changes each page's size.
+        val term = query.trim()
+        val start = skip.coerceAtLeast(0)
+        var page = lastPage?.takeIf {
+            start > 0 && it.term == term && it.adult == adultContentEnabled && it.offset <= start
+        }
+        val visited = mutableSetOf<String>()
+        while (page == null || start >= page.offset + page.items.size) {
+            val url = if (page == null) {
+                if (term.isEmpty()) "/" else "/?s=${java.net.URLEncoder.encode(term, "UTF-8")}&post_type=wp-manga"
+            } else {
+                page.next ?: return CatalogSearchResult(emptyList(), false)
+            }
+            if (!visited.add(url)) return CatalogSearchResult(emptyList(), false)
+            val document = getDocument(url)
+            val items = parseMangaCards(document, adultContentEnabled).map { it.manga }
+            page = SearchPage(term, adultContentEnabled, page?.let { it.offset + it.items.size } ?: 0, items, nextPage(document))
+            lastPage = page
+        }
+        val localSkip = start - page.offset
+        val items = page.items.drop(localSkip).take(take.coerceAtLeast(1))
         return CatalogSearchResult(
-            items = pageItems.drop(localSkip).take(pageSize),
-            hasMore = hasMore || localSkip + pageSize < pageItems.size,
+            items = items,
+            hasMore = page.next != null || localSkip + items.size < page.items.size,
         )
     }
 
     override fun fetchMangaDetail(detailPath: String): MangaDetail {
-        val normalizedPath = normalizeStoredPath(detailPath)
-        val slug = normalizedPath.trim('/').substringAfterLast('/').ifBlank {
-            normalizedPath.trim('/').substringAfterLast('/')
-        }
-        val document = getDocument("/manga/$slug/")
+        val normalizedPath = currentMangaPath(detailPath)
+        val slug = normalizedPath.trim('/').substringAfterLast('/')
+        val document = getDocument(normalizedPath)
         val title = document.selectFirst("h1")?.let(::extractDisplayTitle).orEmpty()
             .ifBlank { document.selectFirst("meta[property=og:title]")?.attr("content")?.trim().orEmpty() }
             .ifBlank { slug.replace('-', ' ') }
@@ -160,6 +179,7 @@ class ManhwaLatinoProvider(
         val description = listOf(
             document.selectFirst("meta[property=og:description]")?.attr("content")?.trim(),
             document.selectFirst("meta[name=description]")?.attr("content")?.trim(),
+            document.selectFirst(".post-content_item .summary-container")?.text()?.trim(),
             document.selectFirst(".manga-excerpt")?.text()?.trim(),
         ).firstOrNull { !it.isNullOrBlank() }.orEmpty()
         val status = extractStatus(document)
@@ -169,7 +189,7 @@ class ManhwaLatinoProvider(
             providerId = id,
             identification = slug,
             title = title,
-            detailPath = normalizedPath.ifBlank { "/manga/$slug/" },
+            detailPath = normalizedPath,
             coverUrl = coverUrl,
             bannerUrl = bannerUrl,
             description = description,
@@ -181,13 +201,14 @@ class ManhwaLatinoProvider(
     }
 
     override fun fetchReaderData(chapterPath: String): ReaderData {
-        val normalizedPath = normalizeStoredPath(chapterPath)
+        val normalizedPath = currentMangaPath(chapterPath)
         val document = getDocument(normalizedPath)
         val chapterTitle = document.selectFirst("#chapter-heading")?.text()?.trim().orEmpty()
             .ifBlank { document.title().trim() }
-        val mangaLink = document.selectFirst(".M-breadcrumb a[href*='/manga/']")
-        val mangaDetailPath = mangaLink?.attr("href")?.normalizePath().orEmpty()
-            .ifBlank { normalizedPath.substringBeforeLast('/').substringBeforeLast('/').let { "$it/" } }
+        val mangaDetailPath = normalizedPath.trimEnd('/').substringBeforeLast('/') + "/"
+        val mangaLink = document.select(".M-breadcrumb a[href], .breadcrumb a[href]").firstOrNull {
+            it.attr("href").normalizePath().trimEnd('/') == mangaDetailPath.trimEnd('/')
+        }
         val mangaTitle = listOf(
             mangaLink?.text(),
             document.selectFirst(".M-breadcrumb img")?.attr("alt"),
@@ -199,9 +220,9 @@ class ManhwaLatinoProvider(
             .map { it.toReaderMangaTitle(chapterTitle) }
             .firstOrNull { it.isUsableReaderMangaTitle() }
             .orEmpty()
-        val chapterOptions = fetchMangaChapters(document, normalizedPath)
+        val chapterOptions = parseChapterElements(selectChapterElements(document))
         val currentIndex = chapterOptions.indexOfFirst { sameChapterPath(id, it.path, normalizedPath) }
-        val previousChapterPath = chapterOptions.getOrNull(currentIndex + 1)?.path
+        val previousChapterPath = if (currentIndex >= 0) chapterOptions.getOrNull(currentIndex + 1)?.path else null
         val nextChapterPath = chapterOptions.getOrNull(currentIndex - 1)?.path
         val pages = document.select(
             "#wp-manga-current-chap + div > p > img, " +
@@ -237,6 +258,9 @@ class ManhwaLatinoProvider(
                 imageUrl = imageUrl.toAbsoluteUrl(),
             )
         }.distinctBy { it.imageUrl }
+        if (pages.isEmpty() || pages.all { it.imageUrl.substringBefore('?').endsWith("/image-placeholder.jpg") }) {
+            throw IOException("Manhwa Latino has no available pages for this chapter")
+        }
         return ReaderData(
             providerId = id,
             mangaTitle = mangaTitle,
@@ -280,15 +304,15 @@ class ManhwaLatinoProvider(
         return document.select(".widget-manga-slider .slider__item")
             .mapNotNull { slide ->
                 if (!adultContentEnabled && isAdultMarked(slide)) return@mapNotNull null
-                val titleLink = slide.selectFirst(".slider__content .post-title a[href*='/manga/'], .slider__thumb a[href*='/manga/']") ?: return@mapNotNull null
-                val detailPath = titleLink.attr("href").normalizePath()
+                val titleLink = slide.selectFirst(".slider__content .post-title a[href], .slider__thumb a[href]") ?: return@mapNotNull null
+                val detailPath = titleLink.mangaPath() ?: return@mapNotNull null
                 val title = titleLink.text().trim().ifBlank {
                     detailPath.trim('/').substringAfterLast('/').replace('-', ' ')
                 }
                 val coverUrl = slide.selectFirst(".slider__thumb img")?.let { image ->
                     imageUrlFromElement(image)
                 }.orEmpty()
-                if (title.isBlank() || !detailPath.startsWith("/manga/")) return@mapNotNull null
+                if (title.isBlank()) return@mapNotNull null
                 MangaSummary(
                     providerId = id,
                     title = title,
@@ -301,14 +325,14 @@ class ManhwaLatinoProvider(
 
     private fun parseArchiveMangaCard(card: Element, adultContentEnabled: Boolean): ParsedMangaCard? {
         if (!adultContentEnabled && isAdultMarked(card)) return null
-        val titleLink = card.selectFirst(".post-title a[href*='/manga/']") ?: return null
+        val titleLink = card.selectFirst(".post-title a[href]") ?: return null
         return buildMangaCard(
             rootElement = card,
             titleLink = titleLink,
             coverSelectors = listOf(
                 ".item-thumb img",
             ),
-            latestChapterSelector = ".list-chapter .chapter a[href*='/manga/']",
+            latestChapterSelector = ".list-chapter .chapter a[href]",
             contentType = card.selectFirst(".manga-type")?.text()?.trim().orEmpty(),
             latestPublication = card.selectFirst(".list-chapter .chapter a")?.text()?.trim().orEmpty(),
             chaptersCount = card.select(".list-chapter .chapter").size.takeIf { it > 0 }?.toString().orEmpty(),
@@ -318,8 +342,7 @@ class ManhwaLatinoProvider(
 
     private fun parseSearchMangaCard(card: Element, adultContentEnabled: Boolean): ParsedMangaCard? {
         if (!adultContentEnabled && isAdultMarked(card)) return null
-        val titleLink = card.selectFirst(".tab-summary .post-title a[href*='/manga/']") ?: return null
-        val latestChapterPath = card.selectFirst(".tab-meta .latest-chap .chapter a[href*='/manga/']")?.attr("href")?.normalizePath()
+        val titleLink = card.selectFirst(".tab-summary .post-title a[href]") ?: return null
         val contentType = card.selectFirst(".tab-thumb .translation_tag")?.text()?.trim().orEmpty()
         val latestPublication = card.selectFirst(".tab-meta .latest-chap .chapter a")?.text()?.trim().orEmpty()
         val chaptersCount = card.selectFirst(".tab-summary .mg_status .summary-content")?.text()?.trim().orEmpty()
@@ -331,12 +354,11 @@ class ManhwaLatinoProvider(
                 ".tab-thumb img",
                 ".item-thumb img",
             ),
-            latestChapterSelector = ".tab-meta .latest-chap .chapter a[href*='/manga/']",
+            latestChapterSelector = ".tab-meta .latest-chap .chapter a[href]",
             contentType = contentType,
             latestPublication = latestPublication,
             chaptersCount = chaptersCount,
             rating = rating,
-            latestChapterPathOverride = latestChapterPath,
         )
     }
 
@@ -349,13 +371,12 @@ class ManhwaLatinoProvider(
         latestPublication: String,
         chaptersCount: String,
         rating: String,
-        latestChapterPathOverride: String? = null,
     ): ParsedMangaCard? {
-        val detailPath = titleLink.attr("href").normalizePath()
+        val detailPath = titleLink.mangaPath() ?: return null
         val title = titleLink.text().trim().ifBlank {
             detailPath.trim('/').substringAfterLast('/').replace('-', ' ')
         }
-        if (title.isBlank() || !detailPath.startsWith("/manga/")) return null
+        if (title.isBlank()) return null
         val coverUrl = coverSelectors.asSequence()
             .mapNotNull { selector ->
                 rootElement.selectFirst(selector)
@@ -375,8 +396,7 @@ class ManhwaLatinoProvider(
         )
         return ParsedMangaCard(
             manga = manga,
-            latestChapterPath = latestChapterPathOverride
-                ?: rootElement.selectFirst(latestChapterSelector)?.attr("href")?.normalizePath(),
+            latestChapterPath = rootElement.selectFirst(latestChapterSelector)?.attr("href")?.normalizePath(),
         )
     }
 
@@ -564,7 +584,7 @@ class ManhwaLatinoProvider(
     private fun extractDisplayTitle(element: Element): String {
         val cloned = element.clone()
         cloned.select(".adult, .badge-round, .manga-title-badges, .translation_tag, .new, .new-tag").remove()
-        return cloned.text()
+        return cloned.text().substringBefore(" >> ")
             .replace(Regex("\\b18\\+\\b", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\bNEW\\b", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\s{2,}"), " ")
@@ -574,7 +594,7 @@ class ManhwaLatinoProvider(
     private fun String?.toReaderMangaTitle(chapterTitle: String): String {
         val cleaned = this
             ?.trim()
-            ?.replace(Regex("\\s*[|\\-–—]\\s*Manhwa\\s+Latino.*$", RegexOption.IGNORE_CASE), "")
+            ?.replace(Regex("\\s*[|\\-–—]\\s*Manhwa[\\s-]+Latino.*$", RegexOption.IGNORE_CASE), "")
             ?.replace(Regex("\\s{2,}"), " ")
             ?.trim()
             .orEmpty()
@@ -621,28 +641,49 @@ class ManhwaLatinoProvider(
     private fun isAdultContentEnabled(): Boolean =
         settingsState.current.adultContentEnabled
 
-    private fun buildSearchPath(query: String, page: Int): String {
-        val encodedQuery = query.trim().takeIf { it.isNotBlank() }?.let { java.net.URLEncoder.encode(it, Charsets.UTF_8.name()) }
-        val path = when {
-            encodedQuery == null && page <= 1 -> "/"
-            encodedQuery == null -> "/page/$page/"
-            page <= 1 -> "/?s=$encodedQuery&post_type=wp-manga"
-            else -> "/page/$page/?s=$encodedQuery&post_type=wp-manga"
+    private fun Element.mangaPath(): String? {
+        val href = absUrl("href").takeIf { it.startsWith("$baseUrl/") } ?: return null
+        val path = href.normalizePath()
+        if (path.trim('/').count { it == '/' } != 1) return null
+        mangaPrefix = path.trimStart('/').substringBefore('/')
+        return path
+    }
+
+    // Older library entries used /manga/. Obtain the live prefix from a title
+    // link instead of embedding the current site-specific path in the app.
+    private fun currentMangaPath(path: String): String {
+        val normalized = normalizeStoredPath(path)
+        if (!normalized.startsWith("/manga/")) return normalized
+        if (mangaPrefix == null) {
+            getDocument("/").selectFirst(".page-item-detail .post-title a[href]")?.mangaPath()
         }
-        return "$baseUrl$path"
+        val prefix = mangaPrefix ?: return normalized
+        return normalized.replaceFirst("/manga/", "/$prefix/")
     }
 
     private fun pagePath(page: Int): String {
         return if (page <= 1) "/" else "/page/$page/"
     }
 
-    private fun hasNextPage(document: Document): Boolean {
-        return document.selectFirst(".wp-pagenavi a.nextpostslink, .wp-pagenavi a.next, a.nextpostslink, a.next") != null
-    }
+    private fun nextPage(document: Document): String? =
+        document.selectFirst("a.nextpostslink[href], .wp-pagenavi a.next[href]")?.absUrl("href")
+            ?.takeIf { it.startsWith("$baseUrl/") && it != document.location() }
 
     private fun getDocument(path: String): Document {
+        val url = path.toAbsoluteUrl()
+        require(url.startsWith("$baseUrl/"))
+        val document = try {
+            if (hasBrowserClearance(url)) loadBrowserDocument(appContext, url) else requestDocument(url)
+        } catch (challenge: BrowserChallenge) {
+            throw BrowserChallenge(challenge.url, WELCOME_TITLE)
+        }
+        if (document.title() == WELCOME_TITLE) throw BrowserChallenge(url, WELCOME_TITLE)
+        return document
+    }
+
+    private fun requestDocument(url: String): Document {
         val request = Request.Builder()
-            .url(path.toAbsoluteUrl())
+            .url(url)
             .header("User-Agent", USER_AGENT)
             .header("Referer", baseUrl)
             .build()
@@ -671,6 +712,14 @@ class ManhwaLatinoProvider(
                 token.lowercase().replaceFirstChar { it.uppercase() }
             }
     }
+
+    private data class SearchPage(
+        val term: String,
+        val adult: Boolean,
+        val offset: Int,
+        val items: List<MangaSummary>,
+        val next: String?,
+    )
 
     private data class ParsedMangaCard(
         val manga: MangaSummary,

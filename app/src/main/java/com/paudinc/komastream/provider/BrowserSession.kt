@@ -7,7 +7,15 @@ import java.io.IOException
 internal const val BROWSER_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
-internal class BrowserChallenge(val url: String) : IOException("Cloudflare challenge still active")
+internal class BrowserChallenge(
+    val url: String,
+    val pendingTitle: String? = null,
+) : IOException("Browser verification still required")
+
+internal fun hasBrowserClearance(url: String): Boolean =
+    CookieManager.getInstance().getCookie(url).orEmpty().split(';').any {
+        it.trim().startsWith("cf_clearance=") && it.substringAfter('=').isNotBlank()
+    }
 
 // Read the browser's current, URL-scoped cookies on each network hop, including redirects.
 // Keeping Set-Cookie intact lets WebView enforce expiry, path and domain restrictions.

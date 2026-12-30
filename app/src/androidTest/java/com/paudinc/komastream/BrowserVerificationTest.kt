@@ -3,6 +3,9 @@ package com.paudinc.komastream
 import com.paudinc.komastream.provider.BrowserChallenge
 import com.paudinc.komastream.provider.providers.MangadotProvider
 import com.paudinc.komastream.ui.viewmodel.BrowserVerification
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -50,6 +53,37 @@ class BrowserVerificationTest {
             assertEquals(if (verified) 2 else 1, attempts)
             assertNull(verification.url)
         }
+    }
+
+    @Test fun lateResponseFromBeforeVerificationDoesNotReopenDialog() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val late = async {
+            var attempts = 0
+            verification.load(provider) {
+                if (++attempts == 1) {
+                    started.complete(Unit)
+                    check(release.await(5, TimeUnit.SECONDS))
+                    throw BrowserChallenge(chapter)
+                }
+                "pages"
+            }
+        }
+        started.await()
+        val first = async {
+            var attempts = 0
+            verification.load(provider) {
+                if (++attempts == 1) throw BrowserChallenge(chapter, "Welcome")
+                "pages"
+            }
+        }
+        awaitDialog()
+        assertEquals("Welcome", verification.challenge?.pendingTitle)
+        verification.finish(true)
+        release.countDown()
+        assertEquals("pages", first.await())
+        assertEquals("pages", withTimeout(3000) { late.await() })
+        assertNull(verification.url)
     }
 
     private suspend fun awaitDialog() = withTimeout(3000) {

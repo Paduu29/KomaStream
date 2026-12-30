@@ -831,9 +831,10 @@ fun KomaStream() {
             }
         }
 
-        viewModel.verification.url?.let { url ->
+        viewModel.verification.challenge?.let { challenge ->
             BrowserBootstrapDialog(
-                url = url,
+                url = challenge.url,
+                pendingTitle = challenge.pendingTitle,
                 title = currentProvider.displayName,
                 onClose = viewModel.verification::finish,
             )

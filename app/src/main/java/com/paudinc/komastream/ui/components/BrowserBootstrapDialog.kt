@@ -40,12 +40,14 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
 import com.paudinc.komastream.provider.BROWSER_USER_AGENT
+import com.paudinc.komastream.provider.hasBrowserClearance
 import kotlinx.coroutines.delay
 
 @Composable
 fun BrowserBootstrapDialog(
     url: String,
     title: String = "Cloudflare",
+    pendingTitle: String? = null,
     onClose: (verified: Boolean) -> Unit,
 ) {
     var webView by remember(url) { mutableStateOf<WebView?>(null) }
@@ -63,9 +65,7 @@ fun BrowserBootstrapDialog(
         if (Uri.parse(page).host != Uri.parse(url).host) return@LaunchedEffect
         while (true) {
             delay(400)
-            if (cookies.getCookie(url).orEmpty().split(';').any {
-                    it.trim().startsWith("cf_clearance=") && it.substringAfter('=').isNotBlank()
-                }) {
+            if (hasBrowserClearance(url)) {
                 cookies.flush()
                 latestOnClose(true)
                 break
@@ -140,7 +140,9 @@ fun BrowserBootstrapDialog(
                                     }
 
                                     override fun onPageFinished(view: WebView, url: String) {
-                                        if (!failed && url == view.url && view.title != "Just a moment...") {
+                                        if (!failed && url == view.url && view.title != "Just a moment..." &&
+                                            (pendingTitle == null || view.title != pendingTitle)
+                                        ) {
                                             finishedUrl = url
                                         }
                                     }
