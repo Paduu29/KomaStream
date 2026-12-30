@@ -9,6 +9,8 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.decode.SvgDecoder
 import com.paudinc.komastream.data.model.AppLanguage
+import com.paudinc.komastream.provider.withBrowserSession
+import com.paudinc.komastream.provider.providers.MangaBallProvider
 import com.paudinc.komastream.utils.AppCacheMaintenance
 import java.io.File
 
@@ -38,6 +40,13 @@ class KomaStreamApp : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
+            .callFactory(
+                appGraph.sharedHttpClient.withBrowserSession(
+                    "mangadot.net", "manhwa-latino.com", "olympusxyz.com",
+                    "mangaball.net", MangaBallProvider.IMAGE_HOST,
+                    referers = mapOf(MangaBallProvider.IMAGE_HOST to "https://mangaball.net/"),
+                )
+            )
             .components {
                 add(SvgDecoder.Factory())
             }

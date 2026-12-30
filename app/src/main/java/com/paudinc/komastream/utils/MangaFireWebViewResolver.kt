@@ -17,8 +17,6 @@ import android.webkit.WebViewClient
 import com.paudinc.komastream.data.model.MangaSummary
 import com.paudinc.komastream.data.model.ReaderData
 import com.paudinc.komastream.data.model.ReaderPage
-import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -31,11 +29,9 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.ceil
 import kotlin.math.min
@@ -49,168 +45,6 @@ class MangaFireWebViewResolver(
 
     init {
         AppCacheMaintenance.trimMangaFirePageCache(context)
-    }
-
-    data class DetailPayload(
-        val titleResponse: JSONObject,
-        val chaptersResponse: JSONObject,
-    )
-
-    fun fetchDetailPayload(titleId: String, detailUrl: String): DetailPayload {
-        val latch = CountDownLatch(1)
-        val titleBody = AtomicReference<String>()
-        val chapterBodies = ConcurrentHashMap<Int, String>()
-        val lastChapterPage = AtomicInteger(0)
-        val error = AtomicReference<Throwable>()
-        val completed = AtomicBoolean(false)
-        val titlePath = "/api/titles/$titleId"
-        val chaptersPath = "$titlePath/chapters"
-        var webView: WebView? = null
-
-        fun finishIfComplete() {
-            val lastPage = lastChapterPage.get()
-            if (
-                titleBody.get() != null &&
-                lastPage > 0 &&
-                chapterBodies.size >= lastPage &&
-                completed.compareAndSet(false, true)
-            ) {
-                latch.countDown()
-            }
-        }
-
-        fun fail(throwable: Throwable) {
-            error.compareAndSet(null, throwable)
-            if (completed.compareAndSet(false, true)) latch.countDown()
-        }
-
-        fun scheduleNextPage(activeWebView: WebView, currentPage: Int, attempt: Int = 0) {
-            mainHandler.postDelayed(
-                {
-                    if (completed.get()) return@postDelayed
-                    activeWebView.evaluateJavascript(
-                        """
-                        (function() {
-                          const pager = document.querySelector(
-                            '.title-detail__chapters-pager .npager, .reader-chapters__pager .npager'
-                          );
-                          if (!pager) return 'wait';
-                          const active = pager.querySelector('.npager__num.is-active');
-                          if (!active || Number(active.textContent.trim()) !== $currentPage) return 'wait';
-                          const nextPage = String($currentPage + 1);
-                          const next = Array.from(pager.querySelectorAll('.npager__num'))
-                            .find(button => button.textContent.trim() === nextPage)
-                            || pager.querySelector('button[aria-label="Next page"]');
-                          if (!next || next.disabled) return 'missing';
-                          next.click();
-                          return 'clicked';
-                        })();
-                        """.trimIndent(),
-                    ) { value ->
-                        if (value == "\"clicked\"") return@evaluateJavascript
-                        if (attempt < CHAPTER_PAGER_MAX_ATTEMPTS) {
-                            scheduleNextPage(activeWebView, currentPage, attempt + 1)
-                        } else {
-                            fail(IOException("Could not advance MangaFire chapter pager from page $currentPage"))
-                        }
-                    }
-                },
-                CHAPTER_PAGE_DELAY_MS,
-            )
-        }
-
-        mainHandler.post {
-            webView = WebView(context)
-            val activeWebView = checkNotNull(webView)
-            activeWebView.settings.javaScriptEnabled = true
-            activeWebView.settings.domStorageEnabled = true
-            activeWebView.settings.loadsImagesAutomatically = false
-            activeWebView.settings.blockNetworkImage = true
-            activeWebView.settings.userAgentString = USER_AGENT
-            activeWebView.webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: WebResourceRequest,
-                ): WebResourceResponse? {
-                    if (request.url.host != HOST) {
-                        return super.shouldInterceptRequest(view, request)
-                    }
-                    val path = request.url.encodedPath
-                    if (path == "$titlePath/volumes") {
-                        return jsonResponse("""{"items":[],"meta":{"hasNext":false}}""")
-                    }
-                    if (path != titlePath && path != chaptersPath) {
-                        return super.shouldInterceptRequest(view, request)
-                    }
-                    if (request.url.getQueryParameter("vrf").isNullOrBlank()) {
-                        return super.shouldInterceptRequest(view, request)
-                    }
-                    if (path == titlePath) {
-                        titleBody.get()?.let { return jsonResponse(it) }
-                    } else {
-                        val requestedPage = request.url.getQueryParameter("page")?.toIntOrNull()
-                        requestedPage?.let(chapterBodies::get)?.let { return jsonResponse(it) }
-                    }
-
-                    return try {
-                        val body = executeProtectedRequest(request, detailUrl)
-                        if (path == titlePath) {
-                            titleBody.compareAndSet(null, body)
-                            finishIfComplete()
-                        } else {
-                            val response = JSONObject(body)
-                            val meta = response.optJSONObject("meta") ?: JSONObject()
-                            val page = meta.optInt("page", 1).coerceAtLeast(1)
-                            val lastPage = meta.optInt("lastPage", page).coerceAtLeast(page)
-                            lastChapterPage.set(lastPage)
-                            if (chapterBodies.putIfAbsent(page, body) == null) {
-                                if (page < lastPage) {
-                                    scheduleNextPage(activeWebView, page)
-                                }
-                                finishIfComplete()
-                            }
-                        }
-                        jsonResponse(body)
-                    } catch (throwable: Throwable) {
-                        fail(throwable)
-                        emptyJsonResponse()
-                    }
-                }
-            }
-            cookieManager.setAcceptCookie(true)
-            cookieManager.setAcceptThirdPartyCookies(activeWebView, true)
-            activeWebView.loadUrl(detailUrl)
-        }
-
-        if (!latch.await(DETAIL_PAYLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-            disposeWebView(webView)
-            throw IOException(
-                "MangaFire chapter collection timed out " +
-                    "(${chapterBodies.size}/${lastChapterPage.get()} pages)"
-            )
-        }
-        disposeWebView(webView)
-        error.get()?.let { throw it }
-        val allChapterItems = JSONArray()
-        chapterBodies.toSortedMap().values.forEach { pageBody ->
-            val items = JSONObject(pageBody).optJSONArray("items") ?: JSONArray()
-            for (index in 0 until items.length()) {
-                allChapterItems.put(items.opt(index))
-            }
-        }
-        return DetailPayload(
-            titleResponse = JSONObject(titleBody.get().orEmpty()),
-            chaptersResponse = JSONObject()
-                .put("items", allChapterItems)
-                .put(
-                    "meta",
-                    JSONObject()
-                        .put("total", allChapterItems.length())
-                        .put("page", 1)
-                        .put("lastPage", 1)
-                        .put("hasNext", false),
-                ),
-        )
     }
 
     fun fetchReaderData(providerId: String, chapterPath: String): ReaderData {
@@ -252,163 +86,94 @@ class MangaFireWebViewResolver(
         )
     }
 
-    /**
-     * MangaFire now protects several JSON endpoints with a browser-issued
-     * token.  OkHttp cannot obtain that token, but a same-origin WebView can.
-     */
-    fun fetchJson(absoluteUrl: String, referer: String = BASE_URL): JSONObject {
+    // The v2 API returns binary responses. Keep requests and response handling in
+    // the site's own browser client and transfer only the resulting JSON.
+    fun fetchResponses(urls: List<String>, referer: String): List<JSONObject> {
         val latch = CountDownLatch(1)
-        val token = AtomicReference<String>()
-        val error = AtomicReference<Throwable>()
-        val completed = AtomicBoolean(false)
+        val payload = AtomicReference<String>()
+        val finished = AtomicBoolean(false)
         var webView: WebView? = null
-        val escapedUrl = JSONObject.quote(absoluteUrl)
-        val callbackPath = "/__komastream_vrf"
+        val script = """
+            (async () => {
+              const moduleUrl = document.querySelector('link[rel="modulepreload"][href*="/polyfill-"]')?.href;
+              if (!moduleUrl) throw new Error('MangaFire client was not found');
+              const site = await import(moduleUrl);
+              const api = site.c.create({
+                baseURL: '/api/v2', withCredentials: true,
+                headers: {Accept: 'application/json', 'Content-Type': 'application/json'}
+              });
+              api.interceptors.request.use(config => site.a(config, c => api.getUri(c)));
+              api.interceptors.response.use(site.r);
+              const responses = [];
+              for (const url of ${JSONArray(urls)}) {
+                const requested = new URL(url);
+                const path = requested.pathname.slice(api.defaults.baseURL.length);
+                const params = {};
+                for (const [key, value] of requested.searchParams) {
+                  const bracket = key.match(/^([^\[\]]+)\[([^\[\]]*)\]$/);
+                  if (!bracket) params[key] = value;
+                  else if (bracket[2]) (params[bracket[1]] ??= {})[bracket[2]] = value;
+                  else (params[bracket[1]] ??= []).push(value);
+                }
+                const result = (await api.get(path, {params})).data;
+                if (path.endsWith('/chapters')) {
+                  const last = result.meta.last_page;
+                  for (let page = 2; page <= last; page++) {
+                    const next = await api.get(path, {params: {...params, page}});
+                    result.data.push(...next.data.data);
+                  }
+                }
+                responses.push(result);
+              }
+              return responses;
+            })().then(responses => { window.komaResult = {responses}; })
+                .catch(error => { window.komaResult = {error: error.message}; });
+        """.trimIndent()
+
+        fun readResult(view: WebView) {
+            if (finished.get()) return
+            view.evaluateJavascript("window.komaResult || null") { value ->
+                if (value == null || value == "null") {
+                    mainHandler.postDelayed({ readResult(view) }, 100L)
+                } else {
+                    payload.set(value)
+                    latch.countDown()
+                }
+            }
+        }
 
         mainHandler.post {
-            webView = WebView(context)
-            val activeWebView = checkNotNull(webView)
-            activeWebView.settings.javaScriptEnabled = true
-            activeWebView.settings.domStorageEnabled = true
-            activeWebView.settings.loadsImagesAutomatically = false
-            activeWebView.settings.blockNetworkImage = true
-            activeWebView.settings.userAgentString = USER_AGENT
-            activeWebView.webViewClient = object : WebViewClient() {
-                private var requestedToken = false
+            if (finished.get()) return@post
+            val view = WebView(context)
+            webView = view
+            view.settings.javaScriptEnabled = true
+            view.settings.domStorageEnabled = true
+            view.settings.loadsImagesAutomatically = false
+            view.settings.blockNetworkImage = true
+            view.webViewClient = object : WebViewClient() {
+                private var started = false
 
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: WebResourceRequest,
-                ): WebResourceResponse? {
-                    if (request.url.host != HOST || request.url.encodedPath != callbackPath) {
-                        return super.shouldInterceptRequest(view, request)
-                    }
-                    if (completed.compareAndSet(false, true)) {
-                        val resolvedToken = request.url.getQueryParameter("token").orEmpty()
-                        val tokenError = request.url.getQueryParameter("error").orEmpty()
-                        when {
-                            resolvedToken.isNotBlank() -> token.set(resolvedToken)
-                            tokenError.isNotBlank() -> error.set(IOException(tokenError))
-                            else -> error.set(IOException("MangaFire generated an empty token"))
-                        }
-                        latch.countDown()
-                    }
-                    return emptyJsonResponse()
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    if (requestedToken || view == null || url.isNullOrBlank() || !url.startsWith(BASE_URL)) return
-                    requestedToken = true
-                    view.evaluateJavascript(
-                        """
-                        (async function() {
-                          const requested = new URL($escapedUrl);
-                          const moduleUrl = Array.from(
-                            document.querySelectorAll('link[rel="modulepreload"][href]')
-                          ).map(link => link.href).find(href => /\/polyfill-[^/]+\.js(?:\?|$)/.test(href));
-                          if (!moduleUrl) throw new Error('MangaFire token module was not found');
-
-                          const tokenModule = await import(moduleUrl);
-                          let transformRequest = null;
-                          tokenModule.a({
-                            interceptors: {
-                              request: {
-                                use: handler => { transformRequest = handler; }
-                              }
-                            }
-                          });
-                          if (typeof transformRequest !== 'function') {
-                            throw new Error('MangaFire token interceptor was not installed');
-                          }
-
-                          const params = {};
-                          for (const [rawKey, value] of requested.searchParams) {
-                            if (rawKey === 'vrf') continue;
-                            const bracket = rawKey.match(/^([^\[\]]+)\[([^\[\]]*)\]$/);
-                            if (bracket && bracket[2] === '') {
-                              (params[bracket[1]] ??= []).push(value);
-                            } else if (bracket) {
-                              (params[bracket[1]] ??= {})[bracket[2]] = value;
-                            } else if (Object.prototype.hasOwnProperty.call(params, rawKey)) {
-                              params[rawKey] = Array.isArray(params[rawKey])
-                                ? [...params[rawKey], value]
-                                : [params[rawKey], value];
-                            } else {
-                              params[rawKey] = value;
-                            }
-                          }
-
-                          const apiPath = requested.pathname.startsWith('/api/')
-                            ? requested.pathname.slice(4)
-                            : requested.pathname;
-                          const transformed = await transformRequest({
-                            url: apiPath,
-                            baseURL: '/api',
-                            method: 'get',
-                            params,
-                            headers: {}
-                          });
-                          const vrf = transformed && transformed.params && transformed.params.vrf;
-                          if (typeof vrf !== 'string' || !vrf) {
-                            throw new Error('MangaFire did not generate a token');
-                          }
-                          return vrf;
-                        })().then(vrf => {
-                          fetch('$callbackPath?token=' + encodeURIComponent(vrf));
-                        }).catch(cause => {
-                          const message = cause instanceof Error ? cause.message : String(cause);
-                          fetch('$callbackPath?error=' + encodeURIComponent(message));
-                        });
-                        """.trimIndent(),
-                        null,
-                    )
+                override fun onPageFinished(view: WebView, url: String) {
+                    if (started || finished.get() || Uri.parse(url).host != HOST) return
+                    started = true
+                    view.evaluateJavascript(script) { readResult(view) }
                 }
             }
             cookieManager.setAcceptCookie(true)
-            cookieManager.setAcceptThirdPartyCookies(activeWebView, true)
-            activeWebView.loadUrl(referer)
+            view.loadUrl(referer)
         }
 
-        if (!latch.await(15, TimeUnit.SECONDS)) {
-            disposeWebView(webView)
-            throw IOException("MangaFire did not generate a token for the requested API URL")
-        }
-        disposeWebView(webView)
-        error.get()?.let { throw IOException("Could not generate MangaFire API token", it) }
-        val tokenizedUrl = mangaFireUrlWithVrf(
-            absoluteUrl = absoluteUrl,
-            vrf = token.get() ?: throw IOException("MangaFire did not generate a token"),
-        )
-        val body = executeProtectedRequest(tokenizedUrl, referer)
-        return runCatching { JSONObject(body) }
-            .getOrElse { throw IOException("Could not parse MangaFire JSON response", it) }
-    }
-
-    private fun executeProtectedRequest(request: WebResourceRequest, referer: String): String {
-        return executeProtectedRequest(
-            url = request.url.toString().toHttpUrlOrNull()
-                ?: throw IOException("Invalid MangaFire protected API URL"),
-            referer = referer,
-        )
-    }
-
-    private fun executeProtectedRequest(url: HttpUrl, referer: String): String {
-        val requestBuilder = Request.Builder()
-            .url(url)
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/json")
-            .header("Referer", referer)
-            .header("X-Requested-With", "XMLHttpRequest")
-        cookieManager.getCookie(url.toString())
-            ?.takeIf { it.isNotBlank() }
-            ?.let { requestBuilder.header("Cookie", it) }
-        client.newCall(requestBuilder.build()).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw IOException("MangaFire protected API returned HTTP ${response.code}")
+        try {
+            if (!latch.await(DETAIL_PAYLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                throw IOException("MangaFire browser request timed out")
             }
-            JSONObject(body)
-            return body
+            val result = JSONObject(payload.get())
+            if (result.has("error")) throw IOException("MangaFire: ${result.optString("error")}")
+            val responses = result.getJSONArray("responses")
+            return urls.indices.map { responses.getJSONObject(it) }
+        } finally {
+            finished.set(true)
+            disposeWebView(webView)
         }
     }
 
@@ -820,19 +585,8 @@ class MangaFireWebViewResolver(
         const val BASE_URL = "https://mangafire.to"
         const val HOST = "mangafire.to"
         const val FILE_SCHEME_PREFIX = "file://"
-        private const val CHAPTER_PAGE_DELAY_MS = 800L
-        private const val CHAPTER_PAGER_MAX_ATTEMPTS = 20
         private const val DETAIL_PAYLOAD_TIMEOUT_SECONDS = 90L
         const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
     }
-}
-
-internal fun mangaFireUrlWithVrf(absoluteUrl: String, vrf: String): HttpUrl {
-    val requestedUrl = absoluteUrl.toHttpUrlOrNull()
-        ?: throw IOException("Invalid MangaFire API URL")
-    return requestedUrl.newBuilder()
-        .removeAllQueryParameters("vrf")
-        .addQueryParameter("vrf", vrf)
-        .build()
 }

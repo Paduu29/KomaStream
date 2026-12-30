@@ -1,6 +1,5 @@
 package com.paudinc.komastream.provider.providers
 
-import android.webkit.CookieManager as WebkitCookieManager
 import com.paudinc.komastream.data.model.AppLanguage
 import com.paudinc.komastream.data.model.CatalogFilterOptions
 import com.paudinc.komastream.data.model.CatalogSearchResult
@@ -21,36 +20,29 @@ import com.paudinc.komastream.data.model.MangaDetail
 import com.paudinc.komastream.data.model.MangaSummary
 import com.paudinc.komastream.data.model.ReaderData
 import com.paudinc.komastream.data.model.ReaderPage
+import com.paudinc.komastream.provider.BROWSER_USER_AGENT
 import com.paudinc.komastream.provider.MangaProvider
+import com.paudinc.komastream.provider.withBrowserSession
 import com.paudinc.komastream.utils.chapterValue
 import com.paudinc.komastream.utils.normalizeStoredPath
+import java.io.IOException
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.JavaNetCookieJar
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
-import java.io.IOException
-import java.net.CookieManager
-import java.net.CookiePolicy
-import java.net.HttpCookie
-import java.net.URI
-import java.util.concurrent.Callable
-import java.util.concurrent.Executors
 
 class MangadotProvider(
     baseClient: OkHttpClient = OkHttpClient(),
 ) : MangaProvider {
     companion object {
         const val PROVIDER_ID = "mangadotnet-en"
-        private const val TAG = "MangadotProvider"
-        private const val CLOUDFLARE_WAIT_TIMEOUT_MS = 60_000L
-        private const val CLOUDFLARE_POLL_INTERVAL_MS = 500L
-        const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+        const val USER_AGENT = BROWSER_USER_AGENT
         private val HOME_FEED_EXECUTOR = Executors.newFixedThreadPool(5)
         val communityNoiseValues = setOf(
             "avatar_url",
@@ -78,17 +70,7 @@ class MangadotProvider(
     override val logoUrl: String = "https://mangadot.net/mangadotnet-purple.svg"
 
     private val baseUrl = "https://mangadot.net"
-    private val webkitCookieManager = WebkitCookieManager.getInstance()
-    private val cookieManager = CookieManager().apply {
-        setCookiePolicy(CookiePolicy.ACCEPT_ALL)
-    }
-    private val cloudflareLock = Any()
-    private val client = baseClient.newBuilder()
-        .cookieJar(JavaNetCookieJar(cookieManager))
-        .build()
-    @Volatile
-    var cloudflareReady: Boolean = false
-        private set
+    private val client = baseClient.withBrowserSession("mangadot.net")
 
     override fun fetchHomeFeed(): HomeFeed {
         val homeFuture = HOME_FEED_EXECUTOR.submit(Callable { getText("/") })
@@ -182,7 +164,7 @@ class MangadotProvider(
         val pageSize = take.coerceAtLeast(1)
         val page = (skip / pageSize) + 1
         val localSkip = skip % pageSize
-        val document = getDocument(
+        val response = getJson(
             buildSearchPath(
                 query = query,
                 categoryIds = categoryIds,
@@ -192,11 +174,11 @@ class MangadotProvider(
                 perPage = pageSize,
             )
         )
-        val pageItems = parseMangaCards(document)
-        val items = pageItems.drop(localSkip).take(pageSize)
+        val pageItems = response.getJSONArray("manga_list").toMangaSummaries()
+        val pagination = response.getJSONObject("pagination")
         return CatalogSearchResult(
-            items = items,
-            hasMore = hasNextPage(document) || localSkip + pageSize < pageItems.size,
+            items = pageItems.drop(localSkip).take(pageSize),
+            hasMore = page < pagination.optInt("total_pages") || localSkip + pageSize < pageItems.size,
         )
     }
 
@@ -255,18 +237,13 @@ class MangadotProvider(
 
     override fun fetchReaderData(chapterPath: String): ReaderData {
         val normalizedPath = normalizeStoredPath(chapterPath)
-        val chapterId = normalizedPath.substringBefore('?').trim('/').substringAfterLast('/')
         val sourceUser = normalizedPath.queryParameter("source") == "user"
         val volumeMode = normalizedPath.queryParameter("mode") == "volume"
-        val apiPath = if (sourceUser) {
-            "/api/uploads/$chapterId/images"
-        } else {
-            "/api/chapters/$chapterId/images"
-        }
-        val response = getJson(apiPath)
+        val response = parseChapterData(getText(normalizedPath))
         val chapter = response.optJSONObject("chapter") ?: JSONObject()
         val manga = response.optJSONObject("manga") ?: JSONObject()
-        val images = response.optJSONArray("images")?.toReaderPages().orEmpty()
+        val images = response.getJSONArray("images").toReaderPages()
+        if (images.isEmpty()) throw IOException("Mangadot returned no pages for $normalizedPath")
 
         val chapterTitle = chapter.optString("chapter_title")
             .trim()
@@ -299,6 +276,35 @@ class MangadotProvider(
         )
     }
 
+    // The public reader embeds its data as a React Router table. Both object keys
+    // and values reference table entries, and the images array defines page order.
+    private fun parseChapterData(html: String): JSONObject {
+        val encoded = html.substringAfter("window.__reactRouterContext.streamController.enqueue(", "")
+        val payload = JSONTokener(encoded).nextValue() as? String
+            ?: throw IOException("Mangadot reader data missing")
+        val table = JSONArray(payload)
+        fun record(row: JSONObject): JSONObject = JSONObject().apply {
+            for (key in row.keys()) {
+                val name = table.getString(key.removePrefix("_").toInt())
+                put(name, table.opt(row.getInt(key)))
+            }
+        }
+
+        var data = record(table.getJSONObject(0))
+        for (key in listOf("loaderData", "pages/ChapterReaderPage", "chapter")) {
+            data = record(data.getJSONObject(key))
+        }
+        data.put("chapter", record(data.getJSONObject("chapter")))
+        data.put("manga", record(data.getJSONObject("manga")))
+        val images = data.getJSONArray("images")
+        data.put("images", JSONArray().apply {
+            for (i in 0 until images.length()) {
+                put(record(table.getJSONObject(images.getInt(i))))
+            }
+        })
+        return data
+    }
+
     override fun downloadBytes(url: String, referer: String?): ByteArray {
         val request = Request.Builder()
             .url(url.toAbsoluteUrl())
@@ -310,99 +316,10 @@ class MangadotProvider(
             }
             .build()
         client.newCall(request).execute().use { response ->
-            val bytes = response.body?.bytes() ?: ByteArray(0)
-            val contentType = response.header("Content-Type").orEmpty()
-            if (contentType.contains("text/html", ignoreCase = true)) {
-                val body = bytes.toString(Charsets.UTF_8)
-                if (looksLikeCloudflareChallenge(body)) {
-                    onCloudflareChallenge("image ${request.url}")
-                }
-            }
             if (!response.isSuccessful) {
                 throw IOException("Mangadot returned HTTP ${response.code} for ${request.url}")
             }
-            return bytes
-        }
-    }
-
-    override fun invalidateCaches() {
-        synchronized(cloudflareLock) {
-            cloudflareReady = false
-        }
-        runCatching {
-            cookieManager.cookieStore.removeAll()
-        }
-        runCatching {
-            webkitCookieManager.setAcceptCookie(true)
-            webkitCookieManager.removeAllCookies(null)
-            webkitCookieManager.flush()
-        }
-    }
-
-    fun waitForCloudflareCookie(timeoutMs: Long = CLOUDFLARE_WAIT_TIMEOUT_MS): Boolean {
-        if (cloudflareReady) return true
-        val deadlineMs = System.currentTimeMillis() + timeoutMs
-        var lastSeenCookieHeader: String = ""
-        while (System.currentTimeMillis() < deadlineMs) {
-            if (markCloudflareReadyIfCookiesPresent()) {
-                return true
-            }
-            val cookieHeader = snapshotWebkitCookies()
-            lastSeenCookieHeader = cookieHeader
-            Thread.sleep(CLOUDFLARE_POLL_INTERVAL_MS)
-        }
-
-        throw IllegalStateException(
-            "Cloudflare challenge was not fully solved before timeout"
-        )
-    }
-
-    fun markCloudflareReadyIfCookiesPresent(): Boolean {
-        if (cloudflareReady) return true
-        val cookieHeader = snapshotWebkitCookies()
-        if (!cookieHeader.contains("cf_clearance=")) {
-            return false
-        }
-        synchronized(cloudflareLock) {
-            if (!cloudflareReady) {
-                syncCookies(cookieHeader)
-                cloudflareReady = true
-            }
-        }
-        return true
-    }
-
-    private fun snapshotWebkitCookies(): String {
-        return runCatching {
-            webkitCookieManager.setAcceptCookie(true)
-            webkitCookieManager.flush()
-            webkitCookieManager.getCookie(baseUrl).orEmpty()
-        }.getOrElse { throwable ->
-            ""
-        }
-    }
-
-    private fun syncCookies(cookieHeader: String) {
-        runCatching {
-            val uri = URI(baseUrl)
-            cookieManager.cookieStore.removeAll()
-            cookieHeader.split(';')
-                .asSequence()
-                .map { it.trim() }
-                .filter { it.isNotBlank() && it.contains('=') }
-                .forEach { token ->
-                    val parts = token.split('=', limit = 2)
-                    val name = parts.getOrNull(0)?.trim().orEmpty()
-                    val value = parts.getOrNull(1)?.trim().orEmpty()
-                    if (name.isBlank() || value.isBlank()) return@forEach
-                    cookieManager.cookieStore.add(
-                        uri,
-                        HttpCookie(name, value).apply {
-                            domain = uri.host
-                            path = "/"
-                        },
-                    )
-                }
+            return response.body.bytes()
         }
     }
 
@@ -637,7 +554,7 @@ class MangadotProvider(
                 val source = item.optString("source").trim()
                 val chapterNumber = item.optString("chapter_number").trim()
                 val chapterTitle = item.optString("chapter_title").trim()
-                val volumeNumber = item.optString("volume_number").trim()
+                val volumeNumber = if (item.isNull("volume_number")) "" else item.optString("volume_number").trim()
                 val pageCount = item.optInt("page_count", 0)
                 val label = chapterTitle.ifBlank { "Chapter ${chapterNumber.ifBlank { chapterId }}" }
                 add(
@@ -663,67 +580,6 @@ class MangadotProvider(
         )
     }
 
-    private fun buildMangaCard(element: Element): MangaSummary? {
-        val link = element.attr("href").trim()
-        val title = element.extractMangaTitle()
-        val coverUrl = element.extractMangaCoverUrl()
-        if (!link.startsWith("/manga/") || title.isBlank()) return null
-        return MangaSummary(
-            providerId = id,
-            title = title,
-            detailPath = link.normalizePath(),
-            coverUrl = coverUrl,
-        )
-    }
-
-    private fun parseMangaCards(document: Document): List<MangaSummary> {
-        return document.select("a[href^=/manga/]")
-            .mapNotNull { card ->
-                val title = card.extractMangaTitle()
-                val coverUrl = card.extractMangaCoverUrl()
-                val detailPath = card.attr("href").trim()
-                if (title.isBlank() || !detailPath.startsWith("/manga/")) {
-                    null
-                } else {
-                    MangaSummary(
-                        providerId = id,
-                        title = title,
-                        detailPath = detailPath.normalizePath(),
-                        coverUrl = coverUrl,
-                    )
-                }
-            }
-            .distinctBy { it.detailPath }
-    }
-
-    private fun Element.extractMangaTitle(): String {
-        return listOfNotNull(
-            selectFirst("div.line-clamp-2")?.text()?.trim(),
-            selectFirst("div.line-clamp-1")?.text()?.trim(),
-            selectFirst("h1")?.text()?.trim(),
-            selectFirst("h2")?.text()?.trim(),
-            selectFirst("h3")?.text()?.trim(),
-            selectFirst("img[alt]")?.attr("alt")?.trim(),
-            attr("title").trim().takeIf { it.isNotBlank() },
-            attr("aria-label").trim().takeIf { it.isNotBlank() },
-            text().trim().takeIf { it.isNotBlank() },
-        ).firstOrNull { it.isNotBlank() }.orEmpty()
-    }
-
-    private fun Element.extractMangaCoverUrl(): String {
-        val image = selectFirst("img")
-        return listOfNotNull(
-            image?.absUrl("src"),
-            image?.absUrl("data-src"),
-            image?.absUrl("data-lazy-src"),
-            image?.absUrl("data-original"),
-            image?.attr("srcset")?.substringBefore(' ')?.trim(),
-            image?.attr("data-srcset")?.substringBefore(' ')?.trim(),
-            attr("data-cover").trim(),
-            selectFirst("[style*='background-image']")?.attr("style")?.extractBackgroundImageUrl(),
-        ).firstOrNull { it.isNotBlank() }.orEmpty()
-    }
-
     private fun buildSearchPath(
         query: String,
         categoryIds: List<String>,
@@ -732,15 +588,15 @@ class MangadotProvider(
         page: Int,
         perPage: Int,
     ): String {
-        val url = "$baseUrl/search".toHttpUrl().newBuilder()
+        val url = "$baseUrl/api/search".toHttpUrl().newBuilder()
             .addQueryParameter("page", page.toString())
-            .addQueryParameter("perPage", perPage.toString())
+            .addQueryParameter("limit", perPage.toString())
         val normalizedSort = sortBy.takeIf { it.isNotBlank() } ?: if (query.isNotBlank()) "relevance" else "latest"
         url.addQueryParameter("sortBy", normalizedSort)
         url.addQueryParameter("sortOrder", "desc")
         query.takeIf { it.isNotBlank() }?.let { url.addQueryParameter("search", it) }
         broadcastStatus.takeIf { it.isNotBlank() && it != "any" }?.let { url.addQueryParameter("status", it) }
-        categoryIds.forEach { origin -> url.addQueryParameter("origin", origin) }
+        if (categoryIds.isNotEmpty()) url.addQueryParameter("origin", categoryIds.joinToString(","))
         return url.build().toString()
     }
 
@@ -1065,11 +921,6 @@ class MangadotProvider(
         return trimmed
     }
 
-    private fun hasNextPage(document: Document): Boolean {
-        val nextButton = document.selectFirst("nav[aria-label='Pagination'] button[aria-label='Next page']")
-        return nextButton != null && !nextButton.hasAttr("disabled")
-    }
-
     private fun buildChapterPath(
         chapterId: String,
         source: String,
@@ -1096,7 +947,7 @@ class MangadotProvider(
             is String -> chapterId.trim().takeIf { it.isNotBlank() }
             else -> null
         } ?: return null
-        val shouldUseUserSource = sourceUser || source == "user"
+        val shouldUseUserSource = source == "user" || (source.isBlank() && sourceUser)
         val query = buildList {
             if (shouldUseUserSource) add("source=user")
             if (volumeMode) add("mode=volume")
@@ -1124,9 +975,6 @@ class MangadotProvider(
             val body = response.body?.string().orEmpty()
             val trimmed = body.trimStart()
 
-            if (looksLikeCloudflareChallenge(trimmed)) {
-                onCloudflareChallenge(path)
-            }
             if (!response.isSuccessful) {
                 throw IOException("Mangadot returned HTTP ${response.code} for $path")
             }
@@ -1147,19 +995,11 @@ class MangadotProvider(
             .build()
         client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
-            if (looksLikeCloudflareChallenge(body)) {
-                onCloudflareChallenge(path)
-            }
             if (!response.isSuccessful) {
                 throw IOException("Mangadot returned HTTP ${response.code} for $path")
             }
             return body
         }
-    }
-
-    private fun onCloudflareChallenge(path: String): Nothing {
-        invalidateCaches()
-        throw IllegalStateException("Cloudflare challenge still active for $path")
     }
 
     private fun String.toAbsoluteUrl(): String {
@@ -1182,15 +1022,6 @@ class MangadotProvider(
             .firstOrNull { (key, _) -> key == name }
             ?.second
             .orEmpty()
-    }
-
-    private fun looksLikeCloudflareChallenge(body: String): Boolean {
-        val lower = body.lowercase()
-        return "cf-chl-" in lower ||
-            "_cf_chl_opt" in lower ||
-            "just a moment" in lower ||
-            ("attention required" in lower && "cloudflare" in lower) ||
-            ("verify you are human" in lower && "cloudflare" in lower)
     }
 
     private fun JSONArray.toMangaSummaries(): List<MangaSummary> {

@@ -4,18 +4,18 @@ import com.paudinc.komastream.data.model.HomeFeedSection
 import com.paudinc.komastream.data.model.HomeSectionPageResult
 import com.paudinc.komastream.data.model.HomeSectionType
 import com.paudinc.komastream.data.model.MangaSummary
+import com.paudinc.komastream.provider.BrowserChallenge
 import com.paudinc.komastream.provider.MangaProvider
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 class HomeController(
     private val scope: CoroutineScope,
+    private val verification: BrowserVerification,
 ) {
     private val _uiState = MutableStateFlow(HomeUiState())
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
@@ -26,7 +26,6 @@ class HomeController(
     fun refreshHome(
         provider: MangaProvider,
         onError: (String) -> Unit,
-        onCloudflareChallenge: (() -> Unit)? = null,
         force: Boolean = false,
     ) {
         if (_uiState.value.isRefreshing && !force) return
@@ -38,7 +37,7 @@ class HomeController(
         scope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
 
-            runCatching { withContext(Dispatchers.IO) { provider.fetchHomeFeed() } }
+            runCatching { verification.load(provider) { provider.fetchHomeFeed() } }
                 .onSuccess { feed ->
                     if (requestToken == refreshToken) {
                         _uiState.update {
@@ -52,14 +51,8 @@ class HomeController(
                 .onFailure {
                     if (requestToken == refreshToken) {
                         _uiState.update { state -> state.copy(isRefreshing = false) }
-                        val message = it.message.orEmpty()
-                        if (
-                            message.contains("Cloudflare challenge", ignoreCase = true) ||
-                            message.contains("cf_clearance", ignoreCase = true) ||
-                            message.contains("challenge was not fully solved", ignoreCase = true)
-                        ) {
+                        if (it is BrowserChallenge) {
                             _uiState.update { state -> state.copy(feed = emptyHomeFeed()) }
-                            onCloudflareChallenge?.invoke()
                         }
                         onError(it.message ?: "Could not load home")
                     }
@@ -99,7 +92,7 @@ class HomeController(
         if (!shouldRefreshFromPagedSource(provider.id, section.id)) return
 
         scope.launch {
-            runCatching { withContext(Dispatchers.IO) { provider.fetchHomeSectionPage(section.id, 1) } }
+            runCatching { verification.load(provider) { provider.fetchHomeSectionPage(section.id, 1) } }
                 .onSuccess { result ->
                     if (result != null && (result.mangas.isNotEmpty() || result.chapters.isNotEmpty())) {
                         updateSectionState(sectionKey) {
@@ -130,7 +123,7 @@ class HomeController(
         updateSectionState(sectionKey) { it.copy(isLoadingMore = true) }
         scope.launch {
             runCatching {
-                withContext(Dispatchers.IO) {
+                verification.load(provider) {
                     provider.fetchHomeSectionPage(sectionId, state.currentPage + 1)
                 }
             }.onSuccess { result ->
@@ -183,6 +176,8 @@ private fun initialHasMore(providerId: String, section: HomeFeedSection): Boolea
     when {
         providerId == "leermangaesp-es" && section.id == "populares" -> section.mangas.size >= 20
         providerId == "leermangaesp-es" && section.id == "capitulos-recientes" -> section.chapters.size >= 20
+        providerId == "mangafire-en" && section.id == "latest-titles" -> section.mangas.isNotEmpty()
+        providerId == "mangaball-en" && section.id in setOf("latest-updates", "popular") -> section.mangas.isNotEmpty()
         providerId == "mangatube-de" && section.id == "latest-updates" -> section.chapters.size >= 40
         providerId == "manhwa-latino-es" && section.id == "featured" -> section.mangas.size >= 20
         providerId == "manhwa-latino-es" && section.id == "latest-updates" -> section.chapters.size >= 20

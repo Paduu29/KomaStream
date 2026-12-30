@@ -90,6 +90,8 @@ import coil.size.Size
 import android.webkit.CookieManager as WebkitCookieManager
 import com.paudinc.komastream.data.model.ReaderData
 import com.paudinc.komastream.data.model.ReaderPage
+import com.paudinc.komastream.provider.BrowserChallenge
+import com.paudinc.komastream.ui.components.BrowserBootstrapDialog
 import com.paudinc.komastream.ui.components.cardBorder
 import com.paudinc.komastream.utils.AppStrings
 import com.paudinc.komastream.utils.OfflineChapterStore
@@ -122,6 +124,14 @@ fun ReaderScreen(
     onBack: () -> Unit,
     isChapterLoading: Boolean = false,
 ) {
+    var challengeUrl by remember(reader.chapterPath) { mutableStateOf<String?>(null) }
+    var imageAttempt by remember(reader.chapterPath) { mutableIntStateOf(0) }
+    challengeUrl?.let { url ->
+        BrowserBootstrapDialog(url) { verified ->
+            challengeUrl = null
+            if (verified) imageAttempt++
+        }
+    }
     val listState = rememberLazyListState()
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val context = LocalContext.current
@@ -313,11 +323,13 @@ fun ReaderScreen(
                     }
                     itemsIndexed(
                         items = reader.pages,
-                        key = { _, page -> "${reader.chapterPath}:${page.id}" },
+                        key = { _, page -> "${reader.chapterPath}:${page.id}:$imageAttempt" },
                         contentType = { _, _ -> "reader-page" }
                     ) { _, page ->
                         val pageKey = "${reader.chapterPath}:${page.id}"
                         ZoomableReaderPage(
+                            onChallenge = { challengeUrl = it },
+                            challengeLabel = strings.solveCloudflare,
                             providerId = reader.providerId,
                             chapterPath = reader.chapterPath,
                             page = page,
@@ -711,6 +723,8 @@ fun ReaderChapterNavigationButtons(
 
 @Composable
 fun ZoomableReaderPage(
+    onChallenge: (String) -> Unit,
+    challengeLabel: String,
     providerId: String,
     chapterPath: String,
     page: ReaderPage,
@@ -847,6 +861,8 @@ fun ZoomableReaderPage(
                 contentAlignment = Alignment.TopCenter
             ) {
                 ReaderNetworkImage(
+                    onChallenge = onChallenge,
+                    challengeLabel = challengeLabel,
                     pageNumberLabel = page.numberLabel,
                     imageModifier = Modifier.fillMaxWidth(),
                     imageRequest = imageRequest,
@@ -860,6 +876,8 @@ fun ZoomableReaderPage(
 
 @Composable
 private fun ReaderNetworkImage(
+    onChallenge: (String) -> Unit,
+    challengeLabel: String,
     pageNumberLabel: String,
     imageModifier: Modifier,
     imageRequest: ImageRequest,
@@ -875,13 +893,19 @@ private fun ReaderNetworkImage(
         loading = {
             ReaderImageLoadingPlaceholder(pageSurfaceColor = pageSurfaceColor)
         },
-        error = {
+        error = { state ->
+            val challenge = state.result.throwable as? BrowserChallenge
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(240.dp)
                     .background(pageSurfaceColor),
-            )
+                contentAlignment = Alignment.Center,
+            ) {
+                if (challenge != null) {
+                    Button(onClick = { onChallenge(challenge.url) }) { Text(challengeLabel) }
+                }
+            }
         },
     )
 }
@@ -1000,12 +1024,6 @@ private fun readerRequestHeaders(providerId: String, chapterPath: String): Heade
         "mangadotnet-en" -> Headers.Builder()
             .add("User-Agent", com.paudinc.komastream.provider.providers.MangadotProvider.USER_AGENT)
             .add("Referer", "https://mangadot.net/")
-            .apply {
-                val cookieHeader = WebkitCookieManager.getInstance().getCookie("https://mangadot.net").orEmpty()
-                if (cookieHeader.isNotBlank()) {
-                    add("Cookie", cookieHeader)
-                }
-            }
             .build()
         "inmanga-es" -> Headers.Builder()
             .add("Referer", "https://inmanga.com$chapterPath")

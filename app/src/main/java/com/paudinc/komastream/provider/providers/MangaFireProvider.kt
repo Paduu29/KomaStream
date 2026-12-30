@@ -27,28 +27,15 @@ class MangaFireProvider(
     override val displayName: String = "MangaFire"
     override val language: AppLanguage = AppLanguage.EN
     override val websiteUrl: String = BASE_URL
-    override val logoUrl: String = "https://mangafire.to/assets/mangafire/favicon.svg"
+    override val logoUrl: String = "$BASE_URL/images/icons/favicon.svg"
 
     override fun fetchHomeFeed(): HomeFeed {
-        val latestTitles = fetchTitleList(
-            path = "/api/titles",
-            query = mapOf(
-                "order[chapter_updated_at]" to "desc",
-                "hot" to "1",
-                "page" to "1",
-                "limit" to HOME_PAGE_SIZE.toString(),
-            ),
-        ).items
-        val trendingTitles = fetchTitleList(
-            path = "/api/top-titles",
-            query = mapOf(
-                "type" to "trending",
-                "days" to "1",
-                "limit" to HOME_PAGE_SIZE.toString(),
-            ),
-        ).items
-        // Chapter endpoints are protected individually. Resolving them here
-        // would launch one browser-token flow per title and block home startup.
+        val (latest, trending) = getResponses(
+            latestTitlesUrl(1),
+            "$API_URL/titles/top?type=popular&days=1&limit=$HOME_PAGE_SIZE",
+        )
+        val latestTitles = latest.getJSONArray("data").toMangaSummaries()
+        val trendingTitles = trending.getJSONArray("data").toMangaSummaries()
         val latestUpdates = emptyList<ChapterSummary>()
 
         val sections = listOf(
@@ -82,26 +69,18 @@ class MangaFireProvider(
 
     override fun fetchHomeSectionPage(sectionId: String, page: Int): HomeSectionPageResult? =
         when (sectionId) {
-            "latest-titles" -> fetchTitleList(
-                path = "/api/titles",
-                query = mapOf(
-                    "order[chapter_updated_at]" to "desc",
-                    "hot" to "1",
-                    "page" to page.coerceAtLeast(1).toString(),
-                    "limit" to HOME_PAGE_SIZE.toString(),
-                ),
-            ).let { result ->
+            "latest-titles" -> getResponses(latestTitlesUrl(page)).single().let { result ->
                 HomeSectionPageResult(
                     type = HomeSectionType.MANGAS,
-                    mangas = result.items,
-                    hasMore = result.hasMore,
+                    mangas = result.getJSONArray("data").toMangaSummaries(),
+                    hasMore = result.optJSONObject("meta")?.optBoolean("has_more") == true,
                 )
             }
             else -> null
         }
 
     override fun fetchCatalogFilterOptions(): CatalogFilterOptions {
-        val data = getJson("/api/filter-options").optJSONObject("data") ?: JSONObject()
+        val data = getResponses("$API_URL/filter-options").single().getJSONObject("data")
         return CatalogFilterOptions(
             categories = data.optJSONArray("genres").toCategoryOptions("genres") +
                 data.optJSONArray("themes").toCategoryOptions("themes") +
@@ -124,23 +103,24 @@ class MangaFireProvider(
         val limit = take.coerceAtLeast(BROWSE_PAGE_SIZE)
         val page = (skip / limit) + 1
         val localSkip = skip % limit
-        val url = "$BASE_URL/api/titles".toHttpUrl().newBuilder()
+        val url = "$API_URL/titles".toHttpUrl().newBuilder()
             .addQueryParameter("page", page.toString())
             .addQueryParameter("limit", limit.toString())
+            .addQueryParameter("with_total", "1")
             .apply {
                 if (query.isNotBlank()) addQueryParameter("keyword", query)
-                addSortQuery(sortBy.ifBlank { DEFAULT_SORT })
+                addSortQuery(sortBy.ifBlank { if (query.isBlank()) DEFAULT_SORT else "relevance:desc" })
                 categoryIds.forEach { addCategoryQuery(it) }
                 if (broadcastStatus.isNotBlank()) addQueryParameter("statuses[]", broadcastStatus)
             }
             .build()
             .toString()
-        val response = getJsonAbsolute(url, referer = "$BASE_URL/browse")
-        val pageItems = response.optJSONArray("items").toMangaSummaries()
+        val response = getResponses(url, referer = "$BASE_URL/browse").single()
+        val pageItems = response.getJSONArray("data").toMangaSummaries()
         val meta = response.optJSONObject("meta")
         return CatalogSearchResult(
             items = pageItems.drop(localSkip).take(take),
-            hasMore = meta?.optBoolean("hasNext", false) == true || localSkip + take < pageItems.size,
+            hasMore = meta?.optBoolean("has_more") == true || localSkip + take < pageItems.size,
         )
     }
 
@@ -148,18 +128,18 @@ class MangaFireProvider(
         val normalizedPath = normalizePath(detailPath)
         val titleId = extractTitleId(normalizedPath)
         val absoluteDetailUrl = toAbsoluteUrl(normalizedPath)
-        val browserPayload = browserResolver?.fetchDetailPayload(titleId, absoluteDetailUrl)
-        val titleResponse = browserPayload?.titleResponse
-            ?: getJson("/api/titles/$titleId", referer = absoluteDetailUrl)
-        val title = titleResponse.optJSONObject("data") ?: JSONObject()
+        val (titleResponse, chaptersResponse) = getResponses(
+            "$API_URL/titles/$titleId",
+            "$API_URL/titles/$titleId/chapters?language=en&order=desc&page=1&limit=100&with_total=1",
+            referer = absoluteDetailUrl,
+        )
+        val title = titleResponse.getJSONObject("data")
         val titlePath = normalizePath(title.optString("url").ifBlank { normalizedPath })
-        val chapters = browserPayload?.chaptersResponse
-            ?.toMangaChapters(titlePath)
-            ?: fetchAllChapters(titleId, titlePath)
+        val chapters = chaptersResponse.toMangaChapters(titlePath)
         val coverUrl = title.optJSONObject("poster")?.optString("large").orEmpty()
             .ifBlank { title.optJSONObject("poster")?.optString("medium").orEmpty() }
-        val synopsis = Jsoup.parseBodyFragment(title.optString("synopsisHtml")).text().trim()
-        val alternateTitles = title.optJSONArray("altTitles").toStringList().take(5)
+        val synopsis = Jsoup.parseBodyFragment(title.optString("synopsis_html")).text().trim()
+        val alternateTitles = title.optJSONArray("alt_titles").toStringList().take(5)
         val genres = title.optJSONArray("genres").toNameList()
         val description = listOf(
             synopsis,
@@ -169,7 +149,7 @@ class MangaFireProvider(
 
         return MangaDetail(
             providerId = id,
-            identification = title.optString("hid").ifBlank { titleId },
+            identification = title.optString("id").ifBlank { titleId },
             title = title.optString("title").ifBlank { normalizedPath.substringAfterLast('/').substringAfter('-') },
             detailPath = titlePath,
             coverUrl = coverUrl,
@@ -185,13 +165,12 @@ class MangaFireProvider(
     override fun fetchReaderData(chapterPath: String): ReaderData {
         val normalizedPath = normalizePath(chapterPath)
         val chapterId = extractChapterId(normalizedPath)
-        val data = getJson("/api/chapters/$chapterId", referer = toAbsoluteUrl(normalizedPath))
-            .optJSONObject("data")
-            ?: JSONObject()
+        val data = getResponses("$API_URL/chapters/$chapterId", referer = toAbsoluteUrl(normalizedPath))
+            .single().getJSONObject("data")
         val title = data.optJSONObject("title") ?: JSONObject()
         val titlePath = normalizePath(title.optString("url"))
         val chapterNumber = data.opt("number")?.toString().orEmpty()
-        val chapterName = data.optString("name")
+        val chapterName = if (data.isNull("name")) "" else data.optString("name")
         val chapterLabel = buildChapterLabel(chapterNumber, chapterName)
 
         return ReaderData(
@@ -202,7 +181,7 @@ class MangaFireProvider(
             chapterPath = normalizedPath,
             previousChapterPath = data.optJSONObject("prev")?.optString("url")?.let(::normalizePath),
             nextChapterPath = data.optJSONObject("next")?.optString("url")?.let(::normalizePath),
-            pages = data.optJSONArray("pages").toReaderPages(),
+            pages = data.getJSONObject("pages").getJSONArray("items").toReaderPages(),
         )
     }
 
@@ -218,29 +197,8 @@ class MangaFireProvider(
         }
     }
 
-    private fun fetchAllChapters(titleId: String, detailPath: String): List<MangaChapter> {
-        val chapters = mutableListOf<MangaChapter>()
-        var page = 1
-        var hasNext: Boolean
-        do {
-            val response = getJson(
-                path = "/api/titles/$titleId/chapters?language=$LANGUAGE_CODE&sort=number&order=desc&page=$page&limit=$CHAPTER_PAGE_SIZE",
-                referer = toAbsoluteUrl(detailPath),
-            )
-            val items = response.optJSONArray("items") ?: JSONArray()
-            for (index in 0 until items.length()) {
-                val chapter = items.optJSONObject(index) ?: continue
-                chapters += chapter.toMangaChapter(detailPath)
-            }
-            val meta = response.optJSONObject("meta")
-            hasNext = meta?.optBoolean("hasNext", false) == true
-            page += 1
-        } while (hasNext && page <= MAX_CHAPTER_PAGES)
-        return chapters.distinctBy { it.id }.sortedByDescending { it.chapterNumberUrl.toDoubleOrNull() ?: 0.0 }
-    }
-
     private fun JSONObject.toMangaChapters(detailPath: String): List<MangaChapter> {
-        val items = optJSONArray("items") ?: JSONArray()
+        val items = getJSONArray("data")
         return buildList {
             for (index in 0 until items.length()) {
                 items.optJSONObject(index)?.toMangaChapter(detailPath)?.let(::add)
@@ -249,39 +207,12 @@ class MangaFireProvider(
             .sortedByDescending { it.chapterNumberUrl.toDoubleOrNull() ?: 0.0 }
     }
 
-    private fun fetchTitleList(path: String, query: Map<String, String>): TitleListResult {
-        val url = "$BASE_URL$path".toHttpUrl().newBuilder().apply {
-            query.forEach { (name, value) -> addQueryParameter(name, value) }
-        }.build().toString()
-        val response = getJsonAbsolute(url, referer = BASE_URL)
-        val meta = response.optJSONObject("meta")
-        return TitleListResult(
-            items = response.optJSONArray("items").toMangaSummaries(),
-            hasMore = meta?.optBoolean("hasNext", false) == true,
-        )
-    }
+    private fun latestTitlesUrl(page: Int) =
+        "$API_URL/titles?sort=hot&page=${page.coerceAtLeast(1)}&limit=$HOME_PAGE_SIZE"
 
-    private fun getJson(path: String, referer: String = BASE_URL): JSONObject =
-        getJsonAbsolute(toAbsoluteUrl(path), referer)
-
-    private fun getJsonAbsolute(absoluteUrl: String, referer: String): JSONObject {
-        val request = Request.Builder()
-            .url(absoluteUrl)
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/json")
-            .header("Referer", referer)
-            .header("X-Requested-With", "XMLHttpRequest")
-            .build()
-        client.newCall(request).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            if (response.isSuccessful) return JSONObject(body)
-            if (response.code == 403 && body.contains("Missing token", ignoreCase = true)) {
-                return browserResolver?.fetchJson(absoluteUrl, referer)
-                    ?: throw IOException("MangaFire requires browser clearance")
-            }
-            throw IOException("MangaFire API returned HTTP ${response.code}")
-        }
-    }
+    private fun getResponses(vararg urls: String, referer: String = BASE_URL): List<JSONObject> =
+        browserResolver?.fetchResponses(urls.toList(), referer)
+            ?: throw IOException("MangaFire requires a browser session")
 
     private fun okhttp3.HttpUrl.Builder.addSortQuery(sortBy: String) {
         val field = sortBy.substringBefore(':').ifBlank { "chapter_updated_at" }
@@ -323,24 +254,23 @@ class MangaFireProvider(
             contentType = optString("type").toDisplayLabel(),
             status = optString("status").toDisplayLabel(),
             periodicity = opt("year")?.toString().orEmpty().takeIf { it != "null" }.orEmpty(),
-            latestPublication = optString("chapterUpdatedAt"),
-            chaptersCount = opt("latestChapter")?.toString().orEmpty().takeIf { it != "null" }.orEmpty(),
-            rating = opt("rating")?.toString().orEmpty().takeIf { it != "null" }.orEmpty(),
-            views = opt("viewsTotal")?.toString().orEmpty().takeIf { it != "null" }.orEmpty(),
+            latestPublication = formatTimestamp(optLong("chapter_updated_at")),
+            chaptersCount = optString("latest_chapter").takeUnless { isNull("latest_chapter") }.orEmpty(),
+            rating = optString("rated_avg").takeUnless { isNull("rated_avg") }.orEmpty(),
         )
     }
 
     private fun JSONObject.toMangaChapter(detailPath: String): MangaChapter {
         val number = opt("number")?.toString().orEmpty()
-        val name = optString("name")
-        val chapterId = optLong("id").toString()
+        val name = if (isNull("name")) "" else optString("name")
+        val chapterId = getString("id")
         return MangaChapter(
             id = chapterId,
             chapterLabel = buildChapterLabel(number, name),
             chapterNumberUrl = number,
             path = chapterPath(detailPath = detailPath, chapterId = chapterId),
             pagesCount = 0,
-            registrationDate = formatTimestamp(optLong("createdAt", 0L)),
+            registrationDate = formatTimestamp(optLong("created_at", 0L)),
             languageCode = optString("language"),
             languageLabel = optString("language").uppercase(Locale.ROOT),
             uploaderLabel = optString("type").toDisplayLabel(),
@@ -459,20 +389,13 @@ class MangaFireProvider(
         }
     }
 
-    private data class TitleListResult(
-        val items: List<MangaSummary>,
-        val hasMore: Boolean,
-    )
-
     private companion object {
         private const val BASE_URL = "https://mangafire.to"
+        private const val API_URL = "$BASE_URL/api/v2"
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-        private const val LANGUAGE_CODE = "en"
         private const val HOME_PAGE_SIZE = 30
         private const val BROWSE_PAGE_SIZE = 30
-        private const val CHAPTER_PAGE_SIZE = 100
-        private const val MAX_CHAPTER_PAGES = 20
         private const val DEFAULT_SORT = "chapter_updated_at:desc"
         private val DATE_FORMATTER: DateTimeFormatter =
             DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneId.systemDefault())

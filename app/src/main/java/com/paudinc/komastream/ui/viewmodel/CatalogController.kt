@@ -3,16 +3,15 @@ package com.paudinc.komastream.ui.viewmodel
 import com.paudinc.komastream.data.repository.CatalogStateInteractor
 import com.paudinc.komastream.provider.MangaProvider
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 class CatalogController(
     private val scope: CoroutineScope,
+    private val verification: BrowserVerification,
     private val catalogStateInteractor: CatalogStateInteractor,
 ) {
     private val _uiState = MutableStateFlow(CatalogUiState())
@@ -20,7 +19,7 @@ class CatalogController(
 
     fun refreshFilterOptions(provider: MangaProvider) {
         scope.launch {
-            runCatching { withContext(Dispatchers.IO) { provider.fetchCatalogFilterOptions() } }
+            runCatching { verification.load(provider) { provider.fetchCatalogFilterOptions() } }
                 .onSuccess { options ->
                     val selectionState = catalogStateInteractor.normalizeSelection(
                         options = options,
@@ -54,7 +53,7 @@ class CatalogController(
             val state = _uiState.value
             val skip = if (loadMore) state.results.size else 0
             runCatching {
-                withContext(Dispatchers.IO) {
+                verification.load(provider) {
                     provider.searchCatalog(
                         query = state.query,
                         categoryIds = state.selectedCategoryIds.toList(),

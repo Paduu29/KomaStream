@@ -37,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 class ReaderController(
     private val scope: CoroutineScope,
+    private val verification: BrowserVerification,
     private val providerRegistry: ProviderRegistry,
     private val libraryStore: LibraryStore,
     private val offlineStore: OfflineChapterStore,
@@ -182,7 +183,7 @@ class ReaderController(
         cachedDetail: MangaDetail,
     ) {
         val provider = providerRegistry.get(providerId)
-        runCatching { withContext(Dispatchers.IO) { provider.fetchMangaDetail(path) } }
+        runCatching { verification.load(provider) { provider.fetchMangaDetail(path) } }
             .onSuccess { detail ->
                 val currentSourceId = _uiState.value.selectedDetail
                     ?.takeIf { it.providerId == providerId && it.detailPath == path }
@@ -425,7 +426,7 @@ class ReaderController(
 
         val provider = providerRegistry.get(providerId)
         Log.d(tag, "loadDetail provider=${provider.id} detailPath=$detailPath")
-        runCatching { withContext(Dispatchers.IO) { provider.fetchMangaDetail(detailPath) } }
+        runCatching { verification.load(provider) { provider.fetchMangaDetail(detailPath) } }
             .onSuccess { detail ->
                 val resolvedDetail = detail.withSelectedChapterSource(
                     preferredSourceId = preferredSourceId,
@@ -460,7 +461,7 @@ class ReaderController(
         onError: (String) -> Unit,
     ) {
         val provider = providerRegistry.get(providerId)
-        runCatching { withContext(Dispatchers.IO) { provider.fetchCommunityPage(path) } }
+        runCatching { verification.load(provider) { provider.fetchCommunityPage(path) } }
             .onSuccess { page ->
                 if (page == null) {
                     _uiState.update {
@@ -511,7 +512,7 @@ class ReaderController(
             ?.readerData
         val readerResult = offlineReader ?: cachedReader ?: runCatching {
             val provider = providerRegistry.get(providerId)
-            withContext(Dispatchers.IO) { provider.fetchReaderData(path) }
+            verification.load(provider) { provider.fetchReaderData(path) }
         }.getOrElse {
             _uiState.update { it.copy(isChapterLoading = false) }
             onError(it.message ?: "Could not open chapter")

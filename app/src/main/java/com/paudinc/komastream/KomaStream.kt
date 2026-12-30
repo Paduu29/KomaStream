@@ -61,15 +61,9 @@ import com.paudinc.komastream.utils.*
 import kotlinx.coroutines.launch
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.paudinc.komastream.ui.components.MangadotAwareAsyncImage
-import com.paudinc.komastream.provider.providers.MangaBallProvider
-import com.paudinc.komastream.provider.providers.MangadotProvider
-import com.paudinc.komastream.provider.providers.ManhwaLatinoProvider
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -132,7 +126,6 @@ fun KomaStream() {
     val malUiState = malSyncController.uiState
     val malCallbackUri by AppDeepLinkStore.malCallbackUri.collectAsStateWithLifecycle()
     val isMalSyncBlocking = malUiState.isSyncing
-    val lifecycleOwner = LocalLifecycleOwner.current
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         uri?.let { viewModel.exportBackup(it) }
@@ -166,32 +159,12 @@ fun KomaStream() {
         is AppUpdateUiState.Downloaded -> state.release
         else -> null
     }
-    // Scope the dialog URL to the selected provider. rememberSaveable without a
-    // provider key can restore the previous provider's URL after a provider
-    // switch, briefly opening (for example) MangaBall while Manhwa Latino is
-    // selected.
-    var browserBootstrapUrl by rememberSaveable(libraryState.selectedProviderId) {
-        mutableStateOf<String?>(null)
-    }
-
     LaunchedEffect(malCallbackUri) {
         if (viewModel.handleMalCallback(malCallbackUri)) {
             AppDeepLinkStore.clearMalCallback()
             activity?.intent?.let { currentIntent ->
                 activity.intent = Intent(currentIntent).apply { data = null }
             }
-        }
-    }
-
-    DisposableEffect(lifecycleOwner, viewModel) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.resumePendingBrowserBootstrap()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -221,10 +194,6 @@ fun KomaStream() {
     }
 
     LaunchedEffect(libraryState.selectedProviderId) {
-        // Never carry a pending WebView URL across provider changes. The second
-        // effect below will populate it from the newly selected provider if a
-        // bootstrap is actually required.
-        browserBootstrapUrl = null
         if (libraryState.selectedProviderId.isBlank()) {
             if (screen !is Screen.ProviderPicker) {
                 viewModel.pushScreen(Screen.ProviderPicker)
@@ -233,29 +202,7 @@ fun KomaStream() {
             if (screen is Screen.ProviderPicker) {
                 viewModel.replaceRoot(RootTab.Home)
             }
-            if (viewModel.isAwaitingBrowserBootstrap) {
-                viewModel.refreshCatalogFilterOptions()
-            } else {
-                viewModel.refreshCurrentProviderContent(clearVisibleData = true)
-            }
-        }
-    }
-
-    LaunchedEffect(viewModel.isAwaitingBrowserBootstrap, currentProvider.id) {
-        if (viewModel.isAwaitingBrowserBootstrap &&
-            (currentProvider is MangadotProvider ||
-                currentProvider is ManhwaLatinoProvider ||
-                currentProvider is MangaBallProvider)
-        ) {
-            val providerUrl = when (val provider = currentProvider) {
-                is MangadotProvider -> if (!provider.markCloudflareReadyIfCookiesPresent()) provider.websiteUrl else null
-                is ManhwaLatinoProvider -> if (!provider.markCloudflareReadyIfCookiesPresent()) provider.websiteUrl else null
-                is MangaBallProvider -> provider.websiteUrl
-                else -> null
-            }
-            if (providerUrl != null && browserBootstrapUrl != providerUrl) {
-                browserBootstrapUrl = providerUrl
-            }
+            viewModel.refreshCurrentProviderContent(clearVisibleData = true)
         }
     }
 
@@ -524,6 +471,11 @@ fun KomaStream() {
                                     onToggleFavorite = { viewModel.toggleFavorite(it) },
                                     isFavorite = favoriteLookup,
                                     isRefreshing = homeUiState.isRefreshing,
+                                    onSolveCloudflare = when (currentProvider.id) {
+                                        "mangadotnet-en", "manhwa-latino-es", "olympusbiblioteca-es", "mangaball-en" ->
+                                            ({ viewModel.refreshHome(force = true) })
+                                        else -> null
+                                    },
                                     onRefresh = {
                                         homeController.refreshHome(
                                             provider = currentProvider,
@@ -533,12 +485,6 @@ fun KomaStream() {
                                                 }
                                             }
                                         )
-                                    },
-                                    onSolveCloudflare = when (currentProvider) {
-                                        is MangadotProvider, is ManhwaLatinoProvider -> {
-                                            { viewModel.invalidateCloudflareClearanceAndRetry(currentProvider.id) }
-                                        }
-                                        else -> null
                                     },
                                 )
                                     RootTab.Library -> LibraryScreen(
@@ -885,18 +831,13 @@ fun KomaStream() {
             }
         }
 
-        browserBootstrapUrl
-            ?.takeIf { it == currentProvider.websiteUrl }
-            ?.let { url ->
-                BrowserBootstrapDialog(
-                    url = url,
-                    title = currentProvider.displayName,
-                    onClose = {
-                        browserBootstrapUrl = null
-                        viewModel.resumePendingBrowserBootstrap()
-                    },
-                )
-            }
+        viewModel.verification.url?.let { url ->
+            BrowserBootstrapDialog(
+                url = url,
+                title = currentProvider.displayName,
+                onClose = viewModel.verification::finish,
+            )
+        }
 
         if (isMalSyncBlocking) {
             val interactionSource = remember { MutableInteractionSource() }

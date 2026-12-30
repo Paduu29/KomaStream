@@ -27,7 +27,6 @@ import com.paudinc.komastream.updater.GitHubRelease
 import com.paudinc.komastream.updater.GitHubReleaseUpdater
 import com.paudinc.komastream.provider.providers.MangaBallProvider
 import com.paudinc.komastream.provider.providers.ManhwaLatinoProvider
-import com.paudinc.komastream.provider.providers.MangadotProvider
 import com.paudinc.komastream.utils.AppStrings
 import com.paudinc.komastream.utils.LibraryStore
 import com.paudinc.komastream.utils.MyAnimeListApi
@@ -40,7 +39,6 @@ import com.paudinc.komastream.utils.sameMangaPath
 import com.paudinc.komastream.utils.resolveMalReadCountForReadChapters
 import java.io.File
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -64,11 +62,7 @@ class KomaViewModel(
     }
 
     private var backgroundWorkStarted = false
-    private var pendingBrowserBootstrapProviderId by mutableStateOf<String?>(null)
-    private var cloudflareBootstrapRetryBlockedUntilMs: Long = 0L
-
-    val isAwaitingBrowserBootstrap: Boolean
-        get() = pendingBrowserBootstrapProviderId != null
+    val verification = BrowserVerification { currentProvider.id }
 
     val navigationController = NavigationController(
         initialStack = initialNavigationStack ?: listOf(
@@ -80,8 +74,8 @@ class KomaViewModel(
         )
     )
 
-    val homeController = HomeController(viewModelScope)
-    val catalogController = CatalogController(viewModelScope, catalogStateInteractor)
+    val homeController = HomeController(viewModelScope, verification)
+    val catalogController = CatalogController(viewModelScope, verification, catalogStateInteractor)
     val malSyncController = MalSyncController(
         context = context,
         scope = viewModelScope,
@@ -102,6 +96,7 @@ class KomaViewModel(
         malSyncController = malSyncController,
     )
     val readerController = ReaderController(
+        verification = verification,
         scope = viewModelScope,
         providerRegistry = providerRegistry,
         libraryStore = libraryStore,
@@ -190,33 +185,24 @@ class KomaViewModel(
     }
 
     fun refreshHome(providerId: String = currentProvider.id, force: Boolean = false) {
-        Log.d(TAG, "refreshHome providerId=$providerId force=$force awaiting=$isAwaitingBrowserBootstrap")
+        Log.d(TAG, "refreshHome providerId=$providerId force=$force")
         providerAccessError(providerId)?.let {
             showError(it)
             return
         }
         val provider = providerRegistry.get(providerId)
-        if (requiresCloudflareBootstrap(providerId) && !cloudflareReady(providerId)) {
-            requestBrowserBootstrap(providerId, force = true)
-            return
-        }
         homeController.refreshHome(
             provider = provider,
             onError = ::showError,
-            onCloudflareChallenge = { requestBrowserBootstrap(providerId) },
             force = force,
         )
     }
 
     fun refreshCatalogFilterOptions() {
         val provider = currentProvider
-        Log.d(TAG, "refreshCatalogFilterOptions providerId=${provider.id} awaiting=$isAwaitingBrowserBootstrap")
+        Log.d(TAG, "refreshCatalogFilterOptions providerId=${provider.id}")
         providerAccessError(provider.id)?.let {
             showError(it)
-            return
-        }
-        if (requiresCloudflareBootstrap(provider.id) && !cloudflareReady(provider.id)) {
-            requestBrowserBootstrap(provider.id, force = true)
             return
         }
         catalogController.refreshFilterOptions(provider)
@@ -486,25 +472,6 @@ class KomaViewModel(
         libraryController.setProviderEnabled(providerId, enabled)
     }
 
-    fun invalidateCloudflareClearance(providerId: String) {
-        when (val provider = providerRegistry.all().firstOrNull { it.id == providerId }) {
-            is MangadotProvider -> provider.invalidateCaches()
-            is ManhwaLatinoProvider -> provider.invalidateCaches()
-            is MangaBallProvider -> provider.invalidateCaches()
-            else -> Unit
-        }
-    }
-
-    fun invalidateCloudflareClearanceAndRetry(providerId: String) {
-        Log.d(TAG, "invalidateCloudflareClearanceAndRetry providerId=$providerId")
-        if (!supportsCloudflareBootstrap(providerId)) return
-        invalidateCloudflareClearance(providerId)
-        if (providerId != MangaBallProvider.PROVIDER_ID) {
-            resetCloudflareBootstrapRetryBlock()
-        }
-        requestBrowserBootstrap(providerId, force = true)
-    }
-
     fun exportBackup(uri: Uri) {
         backupController.exportBackup(uri)
     }
@@ -532,11 +499,7 @@ class KomaViewModel(
         ) {
             libraryController.refreshState()
             libraryController.changeLanguage(libraryController.currentState().appLanguage)
-            homeController.refreshHome(
-                provider = currentProvider,
-                onError = ::showError,
-                onCloudflareChallenge = { requestBrowserBootstrap(currentProvider.id, force = true) },
-            )
+            refreshHome(force = true)
         }
     }
 
@@ -550,72 +513,7 @@ class KomaViewModel(
         homeController.clearFeed()
         catalogController.resetForProviderChange()
         navigationController.replaceRoot(RootTab.Home)
-        if (requiresCloudflareBootstrap(providerId)) {
-            if (providerId == MangaBallProvider.PROVIDER_ID) {
-                pendingBrowserBootstrapProviderId = providerId
-            } else if (cloudflareReady(providerId)) {
-                pendingBrowserBootstrapProviderId = null
-            } else {
-                pendingBrowserBootstrapProviderId = providerId
-            }
-        } else {
-            pendingBrowserBootstrapProviderId = null
-        }
-    }
-
-    fun requestBrowserBootstrap(providerId: String, force: Boolean = false) {
-        Log.d(TAG, "requestBrowserBootstrap providerId=$providerId force=$force")
-        if (!supportsCloudflareBootstrap(providerId)) return
-        val selectedProviderId = libraryController.uiState.value.state.selectedProviderId
-        if (selectedProviderId != providerId) {
-            Log.d(TAG, "ignoring bootstrap for stale provider=$providerId selected=$selectedProviderId")
-            return
-        }
-        if (providerId == MangaBallProvider.PROVIDER_ID) {
-            pendingBrowserBootstrapProviderId = providerId
-        } else if (!force && cloudflareReady(providerId)) {
-            pendingBrowserBootstrapProviderId = null
-        } else {
-            pendingBrowserBootstrapProviderId = providerId
-        }
-    }
-
-    fun resumePendingBrowserBootstrap(): Boolean {
-        val providerId = pendingBrowserBootstrapProviderId ?: return false
-        Log.d(TAG, "resumePendingBrowserBootstrap providerId=$providerId")
-        if (libraryController.uiState.value.state.selectedProviderId != providerId) {
-            pendingBrowserBootstrapProviderId = null
-            return false
-        }
-        if (!supportsCloudflareBootstrap(providerId)) {
-            pendingBrowserBootstrapProviderId = null
-            return false
-        }
-        if (markCloudflareReadyIfCookiesPresent(providerId)) {
-            pendingBrowserBootstrapProviderId = null
-            blockCloudflareBootstrapRetry()
-            viewModelScope.launch {
-                delay(500)
-                refreshHome(providerId = providerId, force = true)
-            }
-            return true
-        }
-        pendingBrowserBootstrapProviderId = null
-        viewModelScope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    waitForCloudflareCookie(providerId)
-                }
-            }.onSuccess {
-                blockCloudflareBootstrapRetry()
-                delay(500)
-                refreshHome(providerId = providerId, force = true)
-            }.onFailure { throwable ->
-                homeController.showEmptyFeed()
-                showError(throwable.message ?: "Cloudflare challenge was not fully solved")
-            }
-        }
-        return true
+        verification.finish(false)
     }
 
     fun refreshCurrentProviderContent(clearVisibleData: Boolean = false) {
@@ -626,10 +524,6 @@ class KomaViewModel(
                 catalogController.clearResults()
             }
             showError(it)
-            return
-        }
-        if (requiresCloudflareBootstrap(provider.id) && !cloudflareReady(provider.id)) {
-            requestBrowserBootstrap(provider.id)
             return
         }
         if (clearVisibleData) {
@@ -733,71 +627,7 @@ class KomaViewModel(
 
     private fun showError(message: String) {
         Log.d(TAG, "showError message=$message provider=${currentProvider.id}")
-        maybeRequestCloudflareBootstrap(message)
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-    }
-
-    private fun maybeRequestCloudflareBootstrap(message: String) {
-        Log.d(TAG, "maybeRequestCloudflareBootstrap provider=${currentProvider.id} message=$message")
-        if (
-            supportsCloudflareBootstrap(currentProvider.id) &&
-            message.contains("Cloudflare challenge still active", ignoreCase = true) &&
-            !isCloudflareBootstrapRetryBlocked()
-        ) {
-            if (currentProvider.id == MangaBallProvider.PROVIDER_ID) {
-                resetCloudflareBootstrapRetryBlock()
-            }
-            requestBrowserBootstrap(currentProvider.id, force = true)
-        }
-    }
-
-    private fun requiresCloudflareBootstrap(providerId: String): Boolean {
-        return providerId == ManhwaLatinoProvider.PROVIDER_ID
-    }
-
-    private fun supportsCloudflareBootstrap(providerId: String): Boolean {
-        return providerId == MangadotProvider.PROVIDER_ID ||
-            providerId == ManhwaLatinoProvider.PROVIDER_ID ||
-            providerId == MangaBallProvider.PROVIDER_ID
-    }
-
-    private fun cloudflareReady(providerId: String): Boolean {
-        return when (val provider = providerRegistry.get(providerId)) {
-            is MangadotProvider -> provider.markCloudflareReadyIfCookiesPresent()
-            is ManhwaLatinoProvider -> provider.markCloudflareReadyIfCookiesPresent()
-            is MangaBallProvider -> provider.markCloudflareReadyIfCookiesPresent()
-            else -> true
-        }
-    }
-
-    private fun markCloudflareReadyIfCookiesPresent(providerId: String): Boolean {
-        return when (val provider = providerRegistry.get(providerId)) {
-            is MangadotProvider -> provider.markCloudflareReadyIfCookiesPresent()
-            is ManhwaLatinoProvider -> provider.markCloudflareReadyIfCookiesPresent()
-            is MangaBallProvider -> provider.markCloudflareReadyIfCookiesPresent()
-            else -> false
-        }
-    }
-
-    private fun waitForCloudflareCookie(providerId: String): Boolean {
-        return when (val provider = providerRegistry.get(providerId)) {
-            is MangadotProvider -> provider.waitForCloudflareCookie()
-            is ManhwaLatinoProvider -> provider.waitForCloudflareCookie()
-            is MangaBallProvider -> provider.waitForCloudflareCookie()
-            else -> false
-        }
-    }
-
-    private fun blockCloudflareBootstrapRetry(durationMs: Long = 10_000L) {
-        cloudflareBootstrapRetryBlockedUntilMs = System.currentTimeMillis() + durationMs
-    }
-
-    private fun resetCloudflareBootstrapRetryBlock() {
-        cloudflareBootstrapRetryBlockedUntilMs = 0L
-    }
-
-    private fun isCloudflareBootstrapRetryBlocked(): Boolean {
-        return System.currentTimeMillis() < cloudflareBootstrapRetryBlockedUntilMs
     }
 
     private fun providerAccessError(providerId: String): String? {

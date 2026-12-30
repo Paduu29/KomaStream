@@ -1,7 +1,6 @@
 package com.paudinc.komastream.provider.providers
 
 import android.content.Context
-import android.webkit.CookieManager as WebkitCookieManager
 import com.paudinc.komastream.data.model.AppLanguage
 import com.paudinc.komastream.data.model.CatalogFilterOptions
 import com.paudinc.komastream.data.model.CatalogSearchResult
@@ -15,24 +14,20 @@ import com.paudinc.komastream.data.model.MangaDetail
 import com.paudinc.komastream.data.model.MangaSummary
 import com.paudinc.komastream.data.model.ReaderData
 import com.paudinc.komastream.data.model.ReaderPage
+import com.paudinc.komastream.provider.BROWSER_USER_AGENT
+import com.paudinc.komastream.provider.BrowserChallenge
 import com.paudinc.komastream.provider.MangaProvider
+import com.paudinc.komastream.provider.withBrowserSession
 import com.paudinc.komastream.utils.LibrarySettingsState
 import com.paudinc.komastream.utils.chapterValue
 import com.paudinc.komastream.utils.normalizeStoredPath
 import com.paudinc.komastream.utils.sameChapterPath
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.JavaNetCookieJar
+import java.io.IOException
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.net.CookieManager
-import java.net.CookiePolicy
-import java.net.HttpCookie
-import java.net.URI
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
 
 class ManhwaLatinoProvider(
     context: Context,
@@ -41,11 +36,7 @@ class ManhwaLatinoProvider(
 ) : MangaProvider {
     companion object {
         const val PROVIDER_ID = "manhwa-latino-es"
-        private const val TAG = "ManhwaLatinoProvider"
-        private const val CLOUDFLARE_WAIT_TIMEOUT_MS = 60_000L
-        private const val CLOUDFLARE_POLL_INTERVAL_MS = 500L
-        const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+        const val USER_AGENT = BROWSER_USER_AGENT
     }
 
     override val id: String = PROVIDER_ID
@@ -55,18 +46,7 @@ class ManhwaLatinoProvider(
     override val logoUrl: String = "https://zai.manhwa-latino.com/wp-content/uploads/2023/05/icon-l.png"
 
     private val baseUrl = websiteUrl
-    private val webkitCookieManager = WebkitCookieManager.getInstance()
-    private val cookieManager = CookieManager().apply {
-        setCookiePolicy(CookiePolicy.ACCEPT_ALL)
-    }
-    private val cloudflareLock = Any()
-    private val client = baseClient.newBuilder()
-        .cookieJar(JavaNetCookieJar(cookieManager))
-        .build()
-
-    @Volatile
-    var cloudflareReady: Boolean = false
-        private set
+    private val client = baseClient.withBrowserSession("manhwa-latino.com")
 
     override fun fetchHomeFeed(): HomeFeed {
         val adultContentEnabled = isAdultContentEnabled()
@@ -270,7 +250,6 @@ class ManhwaLatinoProvider(
     }
 
     override fun downloadBytes(url: String, referer: String?): ByteArray {
-        ensureCloudflareReady()
         val request = Request.Builder()
             .url(url.toAbsoluteUrl())
             .header("User-Agent", USER_AGENT)
@@ -281,101 +260,8 @@ class ManhwaLatinoProvider(
             }
             .build()
         client.newCall(request).execute().use { response ->
-            return response.body?.bytes() ?: ByteArray(0)
-        }
-    }
-
-    override fun invalidateCaches() {
-        synchronized(cloudflareLock) {
-            cloudflareReady = false
-        }
-        runCatching {
-            cookieManager.cookieStore.removeAll()
-        }
-        runCatching {
-            webkitCookieManager.setAcceptCookie(true)
-            webkitCookieManager.removeAllCookies(null)
-            webkitCookieManager.flush()
-        }
-    }
-
-    fun waitForCloudflareCookie(timeoutMs: Long = CLOUDFLARE_WAIT_TIMEOUT_MS): Boolean {
-        if (cloudflareReady) return true
-        val deadlineMs = System.currentTimeMillis() + timeoutMs
-        var lastSeenCookieHeader = ""
-        while (System.currentTimeMillis() < deadlineMs) {
-            if (markCloudflareReadyIfCookiesPresent()) {
-                return true
-            }
-            val cookieHeader = snapshotWebkitCookies()
-            lastSeenCookieHeader = cookieHeader
-            Thread.sleep(CLOUDFLARE_POLL_INTERVAL_MS)
-        }
-        throw IllegalStateException("Cloudflare challenge was not fully solved before timeout")
-    }
-
-    fun markCloudflareReadyIfCookiesPresent(): Boolean {
-        if (cloudflareReady) return true
-        val cookieHeader = snapshotWebkitCookies()
-        if (!cookieHeader.contains("cf_clearance=")) {
-            return false
-        }
-        synchronized(cloudflareLock) {
-            if (!cloudflareReady) {
-                syncCookies(cookieHeader)
-                cloudflareReady = true
-            }
-        }
-        return true
-    }
-
-    private fun ensureCloudflareReady() {
-        if (cloudflareReady) return
-        waitForCloudflareCookie()
-    }
-
-    private fun snapshotWebkitCookies(): String {
-        return runCatching {
-            webkitCookieManager.setAcceptCookie(true)
-            webkitCookieManager.flush()
-            listOf(
-                webkitCookieManager.getCookie(baseUrl).orEmpty(),
-                webkitCookieManager.getCookie("https://www.manhwa-latino.com").orEmpty(),
-            )
-                .flatMap { it.split(';') }
-                .map { it.trim() }
-                .filter { it.isNotBlank() && it.contains('=') }
-                .distinctBy { it.substringBefore('=') }
-                .joinToString("; ")
-        }.getOrElse { throwable ->
-            ""
-        }
-    }
-
-    private fun syncCookies(cookieHeader: String) {
-        runCatching {
-            val uri = URI(baseUrl)
-            cookieManager.cookieStore.removeAll()
-            cookieHeader.split(';')
-                .asSequence()
-                .map { it.trim() }
-                .filter { it.isNotBlank() && it.contains('=') }
-                .forEach { token ->
-                    val parts = token.split('=', limit = 2)
-                    val name = parts.getOrNull(0)?.trim().orEmpty()
-                    val value = parts.getOrNull(1)?.trim().orEmpty()
-                    if (name.isBlank() || value.isBlank()) return@forEach
-                    cookieManager.cookieStore.add(
-                        uri,
-                        HttpCookie(name, value).apply {
-                            // Cloudflare may set the cookie on either the apex
-                            // host or www; use the parent domain so OkHttp sends
-                            // it to both variants.
-                            domain = ".manhwa-latino.com"
-                            path = "/"
-                        },
-                    )
-                }
+            if (!response.isSuccessful) throw IOException("$displayName returned HTTP ${response.code}")
+            return response.body.bytes()
         }
     }
 
@@ -520,6 +406,7 @@ class ManhwaLatinoProvider(
                 response.body?.string().orEmpty()
             }
         }.getOrElse {
+            if (it is BrowserChallenge) throw it
             ""
         }
 
@@ -754,14 +641,14 @@ class ManhwaLatinoProvider(
     }
 
     private fun getDocument(path: String): Document {
-        ensureCloudflareReady()
         val request = Request.Builder()
             .url(path.toAbsoluteUrl())
             .header("User-Agent", USER_AGENT)
             .header("Referer", baseUrl)
             .build()
         client.newCall(request).execute().use { response ->
-            return Jsoup.parse(response.body?.string().orEmpty(), baseUrl)
+            if (!response.isSuccessful) throw IOException("Manhwa Latino returned HTTP ${response.code}")
+            return Jsoup.parse(response.body.string(), response.request.url.toString())
         }
     }
 

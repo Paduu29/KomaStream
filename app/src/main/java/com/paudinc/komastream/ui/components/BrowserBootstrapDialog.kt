@@ -1,7 +1,10 @@
 package com.paudinc.komastream.ui.components
 
 import android.webkit.CookieManager as WebkitCookieManager
-import android.util.Log
+import android.graphics.Bitmap
+import android.net.Uri
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -36,49 +39,42 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
-import com.paudinc.komastream.provider.providers.MangadotProvider
+import com.paudinc.komastream.provider.BROWSER_USER_AGENT
 import kotlinx.coroutines.delay
-import kotlin.time.Duration.Companion.milliseconds
 
 @Composable
 fun BrowserBootstrapDialog(
     url: String,
     title: String = "Cloudflare",
-    onClose: () -> Unit,
+    onClose: (verified: Boolean) -> Unit,
 ) {
-    val tag = "BrowserBootstrap"
     var webView by remember(url) { mutableStateOf<WebView?>(null) }
-    var pageFinished by remember(url) { mutableStateOf(false) }
+    var finishedUrl by remember(url) { mutableStateOf<String?>(null) }
     val latestOnClose by rememberUpdatedState(onClose)
+    val cancel = { onClose(false) }
 
-    BackHandler(onBack = onClose)
+    BackHandler(onBack = cancel)
 
-    LaunchedEffect(url) {
-        Log.d(tag, "open url=$url")
-        var lastCookieHeader = ""
-        var lastCookieChangeAt = 0L
+    LaunchedEffect(finishedUrl) {
+        val page = finishedUrl ?: return@LaunchedEffect
+        val cookies = WebkitCookieManager.getInstance()
+        // A pre-existing cookie or a completed challenge interstitial is insufficient.
+        // Wait for a successful main-frame navigation back to the requested host.
+        if (Uri.parse(page).host != Uri.parse(url).host) return@LaunchedEffect
         while (true) {
-            val cookieHeader = WebkitCookieManager.getInstance().getCookie(url).orEmpty()
-            Log.d(tag, "poll cookies=${cookieHeader.ifBlank { "<empty>" }}")
-            if (cookieHeader != lastCookieHeader) {
-                lastCookieHeader = cookieHeader
-                lastCookieChangeAt = System.currentTimeMillis()
-            }
-            val hasClearance = cookieHeader.contains("cf_clearance=")
-            val settledForMs = System.currentTimeMillis() - lastCookieChangeAt
-            if (hasClearance && pageFinished && settledForMs >= 2_000L) {
-                WebkitCookieManager.getInstance().flush()
-                Log.d(tag, "cf_clearance settled for ${settledForMs}ms, closing dialog")
-                delay(200.milliseconds)
-                latestOnClose()
+            delay(400)
+            if (cookies.getCookie(url).orEmpty().split(';').any {
+                    it.trim().startsWith("cf_clearance=") && it.substringAfter('=').isNotBlank()
+                }) {
+                cookies.flush()
+                latestOnClose(true)
                 break
             }
-            delay(200.milliseconds)
         }
     }
 
     Dialog(
-        onDismissRequest = onClose,
+        onDismissRequest = cancel,
         properties = DialogProperties(
             dismissOnBackPress = true,
             dismissOnClickOutside = false,
@@ -103,11 +99,11 @@ fun BrowserBootstrapDialog(
                         color = MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
-                        text = "Solve the challenge; this closes automatically once ready.",
+                        text = "Complete verification to continue.",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    IconButton(onClick = onClose) {
+                    IconButton(onClick = cancel) {
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Close",
@@ -121,25 +117,35 @@ fun BrowserBootstrapDialog(
                         factory = { viewContext ->
                             WebView(viewContext).apply {
                                 webView = this
-                                Log.d(tag, "webview created for url=$url")
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
                                 settings.cacheMode = WebSettings.LOAD_DEFAULT
-                                settings.userAgentString = MangadotProvider.USER_AGENT
+                                settings.userAgentString = BROWSER_USER_AGENT
                                 WebkitCookieManager.getInstance().setAcceptCookie(true)
                                 WebkitCookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                                 webViewClient = object : WebViewClient() {
-                                    override fun onPageFinished(view: WebView?, finishedUrl: String?) {
-                                        pageFinished = true
-                                        Log.d(tag, "page finished url=${finishedUrl ?: "<unknown>"} current=${view?.url ?: "<none>"}")
+                                    private var failed = false
+
+                                    override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                                        finishedUrl = null
+                                        failed = false
+                                    }
+
+                                    override fun onReceivedHttpError(
+                                        view: WebView,
+                                        request: WebResourceRequest,
+                                        errorResponse: WebResourceResponse,
+                                    ) {
+                                        if (request.isForMainFrame) failed = true
+                                    }
+
+                                    override fun onPageFinished(view: WebView, url: String) {
+                                        if (!failed && url == view.url && view.title != "Just a moment...") {
+                                            finishedUrl = url
+                                        }
                                     }
                                 }
                                 loadUrl(url)
-                            }
-                        },
-                        update = { view ->
-                            if (view.url != url) {
-                                view.loadUrl(url)
                             }
                         },
                     )

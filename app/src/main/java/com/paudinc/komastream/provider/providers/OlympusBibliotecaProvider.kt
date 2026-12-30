@@ -14,8 +14,13 @@ import com.paudinc.komastream.data.model.MangaDetail
 import com.paudinc.komastream.data.model.MangaSummary
 import com.paudinc.komastream.data.model.ReaderData
 import com.paudinc.komastream.data.model.ReaderPage
+import com.paudinc.komastream.provider.BROWSER_USER_AGENT
 import com.paudinc.komastream.provider.MangaProvider
+import com.paudinc.komastream.provider.withBrowserSession
 import com.paudinc.komastream.utils.normalizeStoredPath
+import java.io.IOException
+import java.text.Normalizer
+import java.util.Locale
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -24,12 +29,11 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.text.Normalizer
-import java.util.Locale
 
 class OlympusBibliotecaProvider(
-    private val client: OkHttpClient = OkHttpClient(),
+    baseClient: OkHttpClient = OkHttpClient(),
 ) : MangaProvider {
+    private val client = baseClient.withBrowserSession("olympusxyz.com")
     override val id: String = PROVIDER_ID
     override val displayName: String = "Olympus Biblioteca"
     override val language: AppLanguage = AppLanguage.ES
@@ -155,7 +159,7 @@ class OlympusBibliotecaProvider(
         val payload = getJson("/api/series/$slug?type=$seriesType").optJSONObject("data") ?: JSONObject()
         val genres = payload.optJSONArray("genres").toGenreLabel()
         val status = payload.optJSONObject("status")?.optString("name").cleanText()
-        val coverUrl = payload.optString("cover").cleanText()
+        val coverUrl = payload.optString("cover").cleanText().let(::resolveAbsoluteUrl)
 
         return MangaDetail(
             providerId = id,
@@ -174,10 +178,19 @@ class OlympusBibliotecaProvider(
 
     override fun fetchReaderData(chapterPath: String): ReaderData {
         val normalizedPath = normalizePath(chapterPath)
-        val chapterId = extractChapterId(normalizedPath)
+        // Keep the ID-based library key. The public route redirects to the
+        // chapter number (including decimals), which the reader API now requires.
+        val request = Request.Builder().url(resolveAbsoluteUrl(normalizedPath)).build()
+        val chapterNumber = client.newCall(request).execute().use { response ->
+            val route = response.request.url.encodedPath
+            if (!response.isSuccessful || !route.startsWith("/series/") || "/capitulo/" !in route) {
+                throw IOException("Olympus could not resolve chapter (HTTP ${response.code})")
+            }
+            route.trimEnd('/').substringAfterLast('/')
+        }
         val seriesType = extractSeriesType(normalizedPath)
         val slug = extractSeriesSlug(normalizedPath)
-        val payload = getJson("/api/capitulo/$slug/$chapterId?type=$seriesType")
+        val payload = getJson("/api/capitulo/$slug/$chapterNumber?type=$seriesType")
         val chapter = payload.optJSONObject("chapter") ?: JSONObject()
         val comic = payload.optJSONObject("comic") ?: JSONObject()
         val pages = chapter.optJSONArray("pages").toReaderPages()
@@ -204,7 +217,8 @@ class OlympusBibliotecaProvider(
             .header("Referer", referer?.let(::resolveAbsoluteUrl) ?: BASE_URL)
             .build()
         client.newCall(request).execute().use { response ->
-            return response.body?.bytes() ?: ByteArray(0)
+            if (!response.isSuccessful) throw IOException("$displayName returned HTTP ${response.code}")
+            return response.body.bytes()
         }
     }
 
@@ -214,13 +228,13 @@ class OlympusBibliotecaProvider(
         var lastPage = 1
 
         do {
-            val payload = getJson("$DASHBOARD_URL/api/series/$slug/chapters?page=$page&direction=desc&type=$seriesType")
+            val payload = getJson("/api/series/$slug/chapters?page=$page&direction=desc&type=$seriesType")
             val items = payload.optJSONArray("data") ?: JSONArray()
             for (index in 0 until items.length()) {
                 val item = items.optJSONObject(index) ?: continue
                 val chapterId = item.optInt("id")
                 val chapterName = item.optString("name").trim()
-                if (chapterId <= 0) continue
+                if (chapterId <= 0 || chapterName.isBlank()) continue
                 chapters += MangaChapter(
                     id = chapterId.toString(),
                     chapterLabel = "Capitulo $chapterName",
@@ -250,7 +264,7 @@ class OlympusBibliotecaProvider(
                         id = item.optInt("id"),
                         name = item.optString("name").cleanText(),
                         slug = item.optString("slug").cleanText(),
-                        cover = item.optString("cover").cleanText(),
+                        cover = item.optString("cover").cleanText().let(::resolveAbsoluteUrl),
                         type = item.optString("type").cleanText(),
                     )
                 )
@@ -411,13 +425,15 @@ class OlympusBibliotecaProvider(
             .header("User-Agent", USER_AGENT)
             .build()
         client.newCall(request).execute().use { response ->
-            return response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw IOException("Olympus returned HTTP ${response.code}")
+            return response.body.string()
         }
     }
 
     private fun resolveAbsoluteUrl(path: String): String {
         val value = path.cleanText()
         return when {
+            value.isBlank() -> ""
             value.startsWith("http://") || value.startsWith("https://") -> value
             value.startsWith("/") -> "$BASE_URL$value"
             else -> "$BASE_URL/$value"
@@ -448,10 +464,6 @@ class OlympusBibliotecaProvider(
         return segment
             .removePrefix("comic-")
             .removePrefix("novel-")
-    }
-
-    private fun extractChapterId(path: String): String {
-        return normalizePath(path).trim('/').split('/').getOrNull(1).orEmpty()
     }
 
     private fun normalizeForSearch(value: String): String {
@@ -588,7 +600,7 @@ class OlympusBibliotecaProvider(
                     ReaderPage(
                         id = url.substringAfterLast('/').substringBefore('?').ifBlank { "${index + 1}" },
                         numberLabel = "${index + 1}",
-                        imageUrl = url,
+                        imageUrl = resolveAbsoluteUrl(url),
                     )
                 )
             }
@@ -650,7 +662,7 @@ class OlympusBibliotecaProvider(
         val id = item.optInt("id")
         val name = item.optString("name").cleanText()
         val slug = item.optString("slug").cleanText()
-        val cover = item.optString("cover").cleanText()
+        val cover = item.optString("cover").cleanText().let(::resolveAbsoluteUrl)
         val type = item.optString("type").cleanText().ifBlank {
             when {
                 item.has("novel_id") -> "novel"
@@ -713,13 +725,11 @@ class OlympusBibliotecaProvider(
 
     private companion object {
         const val PROVIDER_ID = "olympusbiblioteca-es"
-        const val BASE_URL = "https://olympusbiblioteca.com"
-        const val DASHBOARD_URL = "https://dashboard.olympusbiblioteca.com"
+        const val BASE_URL = "https://olympusxyz.com"
         const val SECTION_ID_POPULAR_DAY = "popular-del-dia"
         const val SECTION_ID_NEW_RELEASES = "nuevos-lanzamientos"
         const val SECTION_ID_TOP_SERIES = "top-series"
         const val SECTION_ID_NOVELS = "novelas"
-        const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+        const val USER_AGENT = BROWSER_USER_AGENT
     }
 }
